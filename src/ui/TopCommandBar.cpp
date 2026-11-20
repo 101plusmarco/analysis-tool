@@ -12,14 +12,14 @@
 namespace fiskal::ui {
 
 float drawTopCommandBar(AppState& state, float viewport_width) {
-    constexpr float kBarHeight = 84.0f;
+    const float bar_height = dp(86.0f);
 
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
-    ImGui::SetNextWindowSize(ImVec2(viewport_width, kBarHeight));
+    ImGui::SetNextWindowSize(ImVec2(viewport_width, bar_height));
 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ThemePalette::CardBg);
     ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Hairline);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(14.0f), dp(8.0f)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -30,20 +30,23 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
     if (ImGui::Begin("##TopCommandBar", nullptr, flags)) {
         // Row 1: Brand + Data Actions + Export + Panel Toggles
         const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float frame_h = ImGui::GetFrameHeight();
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddCircleFilled(ImVec2(p.x + 6.0f, p.y + 11.0f), 4.5f,
+        dl->AddCircleFilled(ImVec2(p.x + dp(6.0f), p.y + frame_h * 0.5f), dp(4.5f),
                             ImGui::ColorConvertFloat4ToU32(ThemePalette::Cobalt));
-        ImGui::Dummy(ImVec2(16.0f, 1.0f));
-        ImGui::SameLine(0.0f, 2.0f);
+        ImGui::Dummy(ImVec2(dp(16.0f), 1.0f));
+        ImGui::SameLine(0.0f, dp(2.0f));
 
         if (appFonts().ui_heading) ImGui::PushFont(appFonts().ui_heading);
         ImGui::TextUnformatted("Fiskal's Analysis Tool");
         if (appFonts().ui_heading) ImGui::PopFont();
 
-        ImGui::SameLine(0.0f, 14.0f);
-        drawPillBadge("QUANT LAB", ThemePalette::Cobalt);
+        if (viewport_width >= dp(1120.0f)) {
+            ImGui::SameLine(0.0f, dp(12.0f));
+            drawPillBadge("QUANT LAB", ThemePalette::Cobalt);
+        }
 
-        ImGui::SameLine(0.0f, 18.0f);
+        ImGui::SameLine(0.0f, dp(14.0f));
         if (ImGui::Button("Open File")) {
             const std::string path = openNativeFileDialog();
             if (!path.empty()) {
@@ -54,12 +57,12 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
             ImGui::SetTooltip("Open .xlsx, .csv, .tsv, or .json (or drag & drop anywhere)");
         }
 
-        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SameLine(0.0f, dp(6.0f));
         if (ImGui::Button("Google Sheets")) {
             state.open_google_sheets_modal = true;
         }
 
-        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SameLine(0.0f, dp(6.0f));
         if (ImGui::Button("Sample Datasets")) {
             ImGui::OpenPopup("##SampleDatasetsPopup");
         }
@@ -75,7 +78,7 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
             ImGui::EndPopup();
         }
 
-        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SameLine(0.0f, dp(6.0f));
         if (ImGui::Button("Export")) {
             ImGui::OpenPopup("##ExportPopup");
         }
@@ -105,25 +108,32 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
             ImGui::EndPopup();
         }
 
-        // Right-aligned source badge & panel toggles
+        // Right-aligned source badge & panel toggles (gracefully hides badge on narrow screens)
+        const float toggle_btn_w = dp(78.0f);
+        const float toggles_w = toggle_btn_w * 2.0f + dp(6.0f);
+        const float right_margin = dp(14.0f);
+        const float toggles_start_x = viewport_width - toggles_w - right_margin;
+
         const std::string source_badge = "Drop .xlsx/.csv/.json  |  " + state.workbook.source_name;
-        const float toggles_w = 152.0f;
-        const float badge_w = std::min(340.0f, ImGui::CalcTextSize(source_badge.c_str()).x + 12.0f);
-        const float right_x = viewport_width - toggles_w - badge_w - 28.0f;
-        if (right_x > ImGui::GetCursorPosX() + 12.0f) {
-            ImGui::SameLine(right_x);
+        const float badge_w = ImGui::CalcTextSize(source_badge.c_str()).x;
+        const float after_buttons_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + dp(16.0f);
+        const float badge_x = toggles_start_x - badge_w - dp(16.0f);
+        if (badge_x > after_buttons_x) {
+            ImGui::SameLine(badge_x);
             ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextMuted);
             ImGui::TextUnformatted(source_badge.c_str());
             ImGui::PopStyleColor();
         }
 
-        ImGui::SameLine(viewport_width - toggles_w - 14.0f);
-        if (ImGui::Button(state.left_panel_open ? "Hide Data" : "Show Data", ImVec2(72.0f, 0.0f))) {
-            state.left_panel_open = !state.left_panel_open;
-        }
-        ImGui::SameLine(0.0f, 6.0f);
-        if (ImGui::Button(state.right_panel_open ? "Hide Diag" : "Show Diag", ImVec2(72.0f, 0.0f))) {
-            state.right_panel_open = !state.right_panel_open;
+        if (toggles_start_x > after_buttons_x - dp(8.0f)) {
+            ImGui::SameLine(toggles_start_x);
+            if (ImGui::Button(state.left_panel_open ? "Hide Data" : "Show Data", ImVec2(toggle_btn_w, 0.0f))) {
+                state.left_panel_open = !state.left_panel_open;
+            }
+            ImGui::SameLine(0.0f, dp(6.0f));
+            if (ImGui::Button(state.right_panel_open ? "Hide Diag" : "Show Diag", ImVec2(toggle_btn_w, 0.0f))) {
+                state.right_panel_open = !state.right_panel_open;
+            }
         }
 
         ImGui::Spacing();
@@ -139,9 +149,13 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
             WorkspaceTab::SignalsBacktest
         };
 
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f);
+        const bool compact_tabs = (viewport_width < dp(1040.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, dp(4.0f));
+        if (compact_tabs) {
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(dp(6.0f), dp(4.0f)));
+        }
         for (size_t i = 0; i < kTabs.size(); ++i) {
-            if (i > 0) ImGui::SameLine(0.0f, 6.0f);
+            if (i > 0) ImGui::SameLine(0.0f, dp(5.0f));
             const bool active = (state.active_tab == kTabs[i]);
             if (active) {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.157f, 0.255f, 0.431f, 1.00f));
@@ -159,13 +173,16 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
             }
             ImGui::PopStyleColor(4);
         }
+        if (compact_tabs) {
+            ImGui::PopStyleVar();
+        }
         ImGui::PopStyleVar();
     }
     ImGui::End();
 
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
-    return kBarHeight;
+    return bar_height;
 }
 
 void drawWorkbenchModals(AppState& state) {
@@ -175,7 +192,7 @@ void drawWorkbenchModals(AppState& state) {
         state.open_google_sheets_modal = false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(580.0f, 230.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(dp(580.0f), dp(240.0f)), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("Import Google Sheet / Remote CSV", nullptr, ImGuiWindowFlags_NoResize)) {
         ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
         ImGui::TextWrapped(
@@ -209,12 +226,12 @@ void drawWorkbenchModals(AppState& state) {
         ImGui::Separator();
         ImGui::Spacing();
 
-        if (ImGui::Button("Fetch Sheet", ImVec2(120.0f, 0.0f)) || enter_pressed) {
+        if (ImGui::Button("Fetch Sheet", ImVec2(dp(120.0f), 0.0f)) || enter_pressed) {
             state.loadGoogleSheetAsync(state.google_sheet_url_buf);
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(90.0f, 0.0f))) {
+        if (ImGui::Button("Cancel", ImVec2(dp(90.0f), 0.0f))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -226,7 +243,7 @@ void drawWorkbenchModals(AppState& state) {
         state.open_join_modal = false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(480.0f, 260.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(dp(490.0f), dp(275.0f)), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("Join Tables on Date / Timestamp", nullptr, ImGuiWindowFlags_NoResize)) {
         ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
         ImGui::TextWrapped("Merge two workbook sheets or join an external CSV/XLSX/JSON file chronologically on the Date column.");
@@ -261,7 +278,7 @@ void drawWorkbenchModals(AppState& state) {
                 ImGui::EndCombo();
             }
 
-            if (ImGui::Button("Create Joined Sheet", ImVec2(170.0f, 0.0f))) {
+            if (ImGui::Button("Create Joined Sheet", ImVec2(dp(175.0f), 0.0f))) {
                 state.joinWorkbookSheets(state.join_left_sheet, state.join_right_sheet, jt);
                 ImGui::CloseCurrentPopup();
             }
@@ -273,7 +290,7 @@ void drawWorkbenchModals(AppState& state) {
 
         ImGui::Spacing();
         drawSectionHeader("Or Merge External File Into Active Sheet");
-        if (ImGui::Button("Choose File & Join...", ImVec2(180.0f, 0.0f))) {
+        if (ImGui::Button("Choose File & Join...", ImVec2(dp(185.0f), 0.0f))) {
             const std::string path = openNativeFileDialog();
             if (!path.empty()) {
                 state.mergeExternalFileAsync(path, jt);
@@ -281,7 +298,7 @@ void drawWorkbenchModals(AppState& state) {
             }
         }
         ImGui::SameLine();
-        if (ImGui::Button("Close", ImVec2(90.0f, 0.0f))) {
+        if (ImGui::Button("Close", ImVec2(dp(90.0f), 0.0f))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

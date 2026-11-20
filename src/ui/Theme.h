@@ -36,9 +36,11 @@ struct Fonts {
 };
 
 Fonts& appFonts();
+float uiScale() noexcept;
+float dp(float logical_px) noexcept;
 
 void loadObsidianFonts();
-void applyObsidianTheme();
+void applyObsidianTheme(float scale = 1.0f);
 
 // Restrained institutional UI primitives
 void drawSectionHeader(const char* title, const char* right_hint = nullptr);
@@ -49,6 +51,6 @@ void drawKpiCard(const char* id,
                  const std::string& subtext,
                  const ImVec4& accent_color,
                  float width,
-                 float height = 74.0f);
+                 float height = 0.0f);
 
 } // namespace fiskal::ui

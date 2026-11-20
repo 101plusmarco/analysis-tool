@@ -71,7 +71,7 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
     ImGui::SetNextWindowSize(ImVec2(width, height));
 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ThemePalette::CanvasBg);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(12.0f), dp(10.0f)));
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -88,10 +88,10 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
         // ------------------------------------------------------------------
         // 1. Adaptive 5-Card KPI Strip
         // ------------------------------------------------------------------
-        constexpr float kKpiHeight = 76.0f;
-        const float gap = 8.0f;
+        const float kKpiHeight = dp(80.0f);
+        const float gap = dp(8.0f);
         const float avail_w = ImGui::GetContentRegionAvail().x;
-        const float card_w = std::max(100.0f, (avail_w - 4.0f * gap) / 5.0f);
+        const float card_w = std::max(dp(96.0f), (avail_w - 4.0f * gap) / 5.0f);
 
         const std::string kpi1_val = stats ? formatCompactValue(stats->mean, is_pct, is_cur) : "-";
         const std::string kpi1_sub = stats ? ("Med: " + formatCompactValue(stats->median, is_pct, is_cur)) : "No numeric target";
@@ -131,11 +131,11 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
         // 2. Interactive Multi-Subplot ImPlot Canvas
         // ------------------------------------------------------------------
         const float remaining_h = ImGui::GetContentRegionAvail().y;
-        const float plot_area_h = std::max(210.0f, remaining_h * 0.54f);
+        const float plot_area_h = std::max(dp(210.0f), remaining_h * 0.54f);
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ThemePalette::CardBg);
         ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Hairline);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(8.0f), dp(8.0f)));
         if (ImGui::BeginChild("##PlotCanvasCard", ImVec2(-1.0f, plot_area_h), ImGuiChildFlags_Borders,
                               ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
             if (!table.empty() && active_col_idx >= 0) {
@@ -160,14 +160,19 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
 
                 const float sub_w = ImGui::GetContentRegionAvail().x;
                 const float sub_h = ImGui::GetContentRegionAvail().y;
-                const float left_plot_w = sub_w * 0.62f;
-                const float right_plot_w = sub_w - left_plot_w - 8.0f;
+                const bool side_by_side = (sub_w >= dp(640.0f));
+                const float plot_gap = dp(8.0f);
+                const float ts_w = side_by_side ? (sub_w * 0.62f) : sub_w;
+                const float ts_h = side_by_side ? sub_h : ((sub_h - plot_gap) * 0.55f);
+                const float dist_w = side_by_side ? (sub_w - ts_w - plot_gap) : sub_w;
+                const float dist_h = side_by_side ? sub_h : (sub_h - ts_h - plot_gap);
+                const float lw = std::max(1.5f, 1.85f * uiScale());
 
                 // Subplot 1: Time Series Explorer
                 const std::string ts_title = state.overlay_features_normalized
                                                  ? (y_col.name + " & Features (Indexed = 100)")
                                                  : (y_col.name + "  [" + data::seriesTransformLabel(state.pipeline_cfg.series_transform) + "]");
-                if (ImPlot::BeginPlot(ts_title.c_str(), ImVec2(left_plot_w, sub_h), ImPlotFlags_Crosshairs)) {
+                if (ImPlot::BeginPlot(ts_title.c_str(), ImVec2(ts_w, ts_h), ImPlotFlags_Crosshairs)) {
                     ImPlot::SetupAxes(has_date ? "Date" : "Index",
                                       state.overlay_features_normalized ? "Indexed (Base 100)" : y_col.name.c_str(),
                                       ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
@@ -179,7 +184,7 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                         if (!state.overlay_features_normalized) {
                             ImPlotSpec line_spec;
                             line_spec.LineColor = ThemePalette::Cobalt;
-                            line_spec.LineWeight = 2.0f;
+                            line_spec.LineWeight = lw;
                             ImPlot::PlotLine(y_col.name.c_str(), xs.data(), ys.data(), static_cast<int>(xs.size()), line_spec);
 
                             ImPlotSpec fill_spec;
@@ -209,7 +214,7 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                                 if (!nx.empty()) {
                                     ImPlotSpec spec;
                                     spec.LineColor = color;
-                                    spec.LineWeight = 1.85f;
+                                    spec.LineWeight = lw;
                                     ImPlot::PlotLine(col.name.c_str(), nx.data(), ny.data(), static_cast<int>(nx.size()), spec);
                                 }
                             };
@@ -230,10 +235,12 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                     ImPlot::EndPlot();
                 }
 
-                ImGui::SameLine(0.0f, 8.0f);
+                if (side_by_side) {
+                    ImGui::SameLine(0.0f, plot_gap);
+                }
 
                 // Subplot 2: Empirical Distribution + Normal & Student-t Overlay
-                if (ImPlot::BeginPlot("Empirical Density & Parametric Fit", ImVec2(right_plot_w, sub_h), ImPlotFlags_Crosshairs)) {
+                if (ImPlot::BeginPlot("Empirical Density & Parametric Fit", ImVec2(dist_w, dist_h), ImPlotFlags_Crosshairs)) {
                     ImPlot::SetupAxes("Value", "Density", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
                     if (stats && !stats->distribution.bin_centers.empty()) {
                         const auto& dist = stats->distribution;
@@ -252,7 +259,7 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                         if (state.show_normal_overlay && !dist.curve_x.empty()) {
                             ImPlotSpec norm_spec;
                             norm_spec.LineColor = ThemePalette::MintTeal;
-                            norm_spec.LineWeight = 2.0f;
+                            norm_spec.LineWeight = lw;
                             ImPlot::PlotLine("Normal PDF",
                                              dist.curve_x.data(),
                                              dist.normal_pdf.data(),
@@ -264,7 +271,7 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                             std::snprintf(t_label, sizeof(t_label), "Student-t (df=%.1f)", dist.student_t.df);
                             ImPlotSpec t_spec;
                             t_spec.LineColor = ThemePalette::Amber;
-                            t_spec.LineWeight = 2.2f;
+                            t_spec.LineWeight = lw * 1.1f;
                             ImPlot::PlotLine(t_label,
                                              dist.curve_x.data(),
                                              dist.student_t_pdf.data(),
@@ -289,14 +296,14 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
         // ------------------------------------------------------------------
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ThemePalette::CardBg);
         ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Hairline);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(10.0f), dp(8.0f)));
         if (ImGui::BeginChild("##SpreadsheetCard", ImVec2(-1.0f, -1.0f), ImGuiChildFlags_Borders)) {
             ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
             ImGui::Text("DATA GRID  (%s)", table.name.c_str());
             ImGui::PopStyleColor();
 
-            ImGui::SameLine(0.0f, 16.0f);
-            ImGui::SetNextItemWidth(220.0f);
+            ImGui::SameLine(0.0f, dp(16.0f));
+            ImGui::SetNextItemWidth(dp(220.0f));
             ImGui::InputTextWithHint("##GridSearch", "Filter rows (date or text)...",
                                      state.table_search_buf, sizeof(state.table_search_buf));
 
@@ -336,10 +343,10 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                 if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
                 if (ImGui::BeginTable("##VirtualizedGrid", col_count + 1, tflags, ImVec2(0.0f, 0.0f))) {
                     ImGui::TableSetupScrollFreeze(1, 1);
-                    ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 48.0f);
+                    ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, dp(48.0f));
                     for (int c = 0; c < col_count; ++c) {
                         const auto& col = table.columns[static_cast<size_t>(c)];
-                        const float col_w = (col.type == data::ColumnType::Date) ? 102.0f : 114.0f;
+                        const float col_w = (col.type == data::ColumnType::Date) ? dp(104.0f) : dp(116.0f);
                         ImGui::TableSetupColumn(col.name.c_str(), ImGuiTableColumnFlags_WidthFixed, col_w);
                     }
                     ImGui::TableHeadersRow();
@@ -400,7 +407,7 @@ void drawDataEtlRightPanel(AppState& state, float x, float y, float width, float
 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ThemePalette::CardBg);
     ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Hairline);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(12.0f), dp(10.0f)));
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -415,7 +422,7 @@ void drawDataEtlRightPanel(AppState& state, float x, float y, float width, float
             ImGui::TextWrapped("%s", wstat.active_label.c_str());
             ImGui::PopStyleColor();
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ThemePalette::Cobalt);
-            ImGui::ProgressBar(wstat.progress, ImVec2(-74.0f, 16.0f));
+            ImGui::ProgressBar(wstat.progress, ImVec2(-dp(74.0f), dp(16.0f)));
             ImGui::PopStyleColor();
             ImGui::SameLine();
             if (ImGui::SmallButton("Cancel")) {
@@ -423,7 +430,7 @@ void drawDataEtlRightPanel(AppState& state, float x, float y, float width, float
             }
         } else {
             drawPillBadge("READY", ThemePalette::MintTeal);
-            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::SameLine(0.0f, dp(8.0f));
             ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
             ImGui::TextUnformatted("Async worker idle");
             ImGui::PopStyleColor();
@@ -457,10 +464,11 @@ void drawDataEtlRightPanel(AppState& state, float x, float y, float width, float
         // 3. Detailed Descriptive Statistics
         const auto* st = state.activeSeriesStats();
         if (st) {
+            const float val_col_w = dp(122.0f);
             drawSectionHeader("MOMENTS & DISPERSION", st->column_name.c_str());
             if (ImGui::BeginTable("##MomentsTbl", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
                 ImGui::TableSetupColumn("Metric", ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 118.0f);
+                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, val_col_w);
                 drawStatRow("Valid Observations", std::to_string(st->valid_count) + " / " + std::to_string(st->total_count));
                 drawStatRow("Mean", formatFixed(st->mean, 4), &ThemePalette::Cobalt);
                 drawStatRow("Median (P50)", formatFixed(st->median, 4));
@@ -479,7 +487,7 @@ void drawDataEtlRightPanel(AppState& state, float x, float y, float width, float
             drawSectionHeader("NORMALITY & TAIL FIT");
             if (ImGui::BeginTable("##NormTbl", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
                 ImGui::TableSetupColumn("Diagnostic", ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 118.0f);
+                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, val_col_w);
                 drawStatRow("Jarque-Bera Stat", formatFixed(st->jarque_bera_stat, 3));
                 const ImVec4 jb_col = st->reject_normality_5pct ? ThemePalette::CoralRose : ThemePalette::MintTeal;
                 drawStatRow("Jarque-Bera p-Value", formatFixed(st->jarque_bera_pvalue, 5), &jb_col);
@@ -499,7 +507,7 @@ void drawDataEtlRightPanel(AppState& state, float x, float y, float width, float
             drawSectionHeader("QUANTILE LADDER");
             if (ImGui::BeginTable("##QuantTbl", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
                 ImGui::TableSetupColumn("Quantile", ImGuiTableColumnFlags_WidthStretch);
-                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, 118.0f);
+                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthFixed, val_col_w);
                 drawStatRow("P01 (1%)", formatFixed(st->quantiles.p01, 4));
                 drawStatRow("P05 (5%)", formatFixed(st->quantiles.p05, 4));
                 drawStatRow("P10 (10%)", formatFixed(st->quantiles.p10, 4));

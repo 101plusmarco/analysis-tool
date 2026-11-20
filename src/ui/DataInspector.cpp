@@ -15,7 +15,7 @@ void drawDataInspector(AppState& state, float x, float y, float width, float hei
 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ThemePalette::CardBg);
     ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Hairline);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(12.0f), dp(10.0f)));
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -199,7 +199,7 @@ void drawDataInspector(AppState& state, float x, float y, float width, float hei
 
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram,
                               h.completeness_pct >= 99.0 ? ThemePalette::MintTeal : ThemePalette::Amber);
-        ImGui::ProgressBar(static_cast<float>(h.completeness_pct / 100.0), ImVec2(-1.0f, 6.0f), "");
+        ImGui::ProgressBar(static_cast<float>(h.completeness_pct / 100.0), ImVec2(-1.0f, dp(6.0f)), "");
         ImGui::PopStyleColor();
 
         ImGui::Spacing();
@@ -230,13 +230,14 @@ void drawDataInspector(AppState& state, float x, float y, float width, float hei
                                       is_selected ? ImVec4(0.114f, 0.165f, 0.255f, 1.0f) : ThemePalette::CanvasBg);
                 ImGui::PushStyleColor(ImGuiCol_Border,
                                       is_selected ? ThemePalette::Cobalt : ThemePalette::Hairline);
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(8.0f), dp(6.0f)));
 
-                if (ImGui::BeginChild("##ColCard", ImVec2(-1.0f, 56.0f), ImGuiChildFlags_Borders,
+                const float card_h = ImGui::GetFrameHeightWithSpacing() * 2.0f + dp(10.0f);
+                if (ImGui::BeginChild("##ColCard", ImVec2(-1.0f, card_h), ImGuiChildFlags_Borders,
                                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
                     drawPillBadge(type_tag, type_color);
-                    ImGui::SameLine(0.0f, 6.0f);
-                    if (ImGui::Selectable(col.name.c_str(), is_selected, ImGuiSelectableFlags_None, ImVec2(0.0f, 18.0f))) {
+                    ImGui::SameLine(0.0f, dp(6.0f));
+                    if (ImGui::Selectable(col.name.c_str(), is_selected, ImGuiSelectableFlags_None, ImVec2(0.0f, ImGui::GetTextLineHeight() + dp(3.0f)))) {
                         if (col.type == data::ColumnType::Numeric) {
                             state.selected_series_name = col.name;
                         }

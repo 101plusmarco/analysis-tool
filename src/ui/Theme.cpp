@@ -1,7 +1,7 @@
 #include "ui/Theme.h"
 
-#include <rlImGui.h>
-
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <vector>
 
@@ -10,6 +10,9 @@ namespace fiskal::ui {
 namespace {
 
 Fonts g_fonts;
+float g_ui_scale = 1.0f;
+bool g_colormap_initialized = false;
+ImPlotColormap g_quant_colormap = 0;
 
 std::string findFirstExistingFont(const std::vector<std::string>& candidates) {
     for (const auto& path : candidates) {
@@ -24,6 +27,14 @@ std::string findFirstExistingFont(const std::vector<std::string>& candidates) {
 
 Fonts& appFonts() {
     return g_fonts;
+}
+
+float uiScale() noexcept {
+    return g_ui_scale;
+}
+
+float dp(float logical_px) noexcept {
+    return std::round(logical_px * g_ui_scale);
 }
 
 void loadObsidianFonts() {
@@ -64,8 +75,13 @@ void loadObsidianFonts() {
     }
 }
 
-void applyObsidianTheme() {
+void applyObsidianTheme(float scale) {
+    g_ui_scale = std::clamp(scale, 0.75f, 3.0f);
+
+    // Reset style cleanly before applying base 1.0x metrics + ScaleAllSizes so
+    // live DPI / zoom changes never compound padding or spacing.
     ImGuiStyle& st = ImGui::GetStyle();
+    st = ImGuiStyle();
     st.WindowPadding = ImVec2(12.0f, 10.0f);
     st.FramePadding = ImVec2(9.0f, 5.0f);
     st.CellPadding = ImVec2(8.0f, 4.0f);
@@ -87,6 +103,14 @@ void applyObsidianTheme() {
     st.PopupBorderSize = 1.0f;
     st.FrameBorderSize = 1.0f;
     st.TabBorderSize = 0.0f;
+
+    st.ScaleAllSizes(g_ui_scale);
+    // Keep hairline borders crisp at 1px even on HiDPI screens
+    st.WindowBorderSize = 1.0f;
+    st.ChildBorderSize = 1.0f;
+    st.PopupBorderSize = 1.0f;
+    st.FrameBorderSize = 1.0f;
+    st.FontScaleDpi = g_ui_scale;
 
     auto& c = st.Colors;
     c[ImGuiCol_Text]                 = ThemePalette::TextPrimary;
@@ -142,11 +166,12 @@ void applyObsidianTheme() {
     c[ImGuiCol_PlotLines]            = ThemePalette::Cobalt;
     c[ImGuiCol_TextSelectedBg]       = ThemePalette::CobaltSoft;
 
-    // ImPlot styling
+    // ImPlot styling (scaled cleanly with DPI)
     ImPlotStyle& ps = ImPlot::GetStyle();
-    ps.PlotPadding = ImVec2(10, 10);
-    ps.LabelPadding = ImVec2(6, 6);
-    ps.LegendPadding = ImVec2(8, 6);
+    ps.PlotPadding = ImVec2(dp(10.0f), dp(10.0f));
+    ps.LabelPadding = ImVec2(dp(6.0f), dp(6.0f));
+    ps.LegendPadding = ImVec2(dp(8.0f), dp(6.0f));
+    ps.LegendInnerPadding = ImVec2(dp(6.0f), dp(5.0f));
     ps.PlotBorderSize = 1.0f;
     ps.MinorAlpha = 0.15f;
 
@@ -163,18 +188,21 @@ void applyObsidianTheme() {
     ps.Colors[ImPlotCol_AxisTick]      = ThemePalette::HairlineBright;
     ps.Colors[ImPlotCol_Crosshairs]    = ImVec4(0.490f, 0.650f, 1.000f, 0.55f);
 
-    static const ImVec4 kQuantPalette[8] = {
-        ThemePalette::Cobalt,
-        ThemePalette::Amber,
-        ThemePalette::MintTeal,
-        ThemePalette::Violet,
-        ThemePalette::CoralRose,
-        ImVec4(0.220f, 0.741f, 0.973f, 1.00f), // Sky
-        ImVec4(0.984f, 0.573f, 0.235f, 1.00f), // Warm Orange
-        ImVec4(0.639f, 0.902f, 0.208f, 1.00f)  // Lime
-    };
-    const ImPlotColormap cmap = ImPlot::AddColormap("ObsidianQuant", kQuantPalette, 8);
-    ps.Colormap = cmap;
+    if (!g_colormap_initialized) {
+        static const ImVec4 kQuantPalette[8] = {
+            ThemePalette::Cobalt,
+            ThemePalette::Amber,
+            ThemePalette::MintTeal,
+            ThemePalette::Violet,
+            ThemePalette::CoralRose,
+            ImVec4(0.220f, 0.741f, 0.973f, 1.00f), // Sky
+            ImVec4(0.984f, 0.573f, 0.235f, 1.00f), // Warm Orange
+            ImVec4(0.639f, 0.902f, 0.208f, 1.00f)  // Lime
+        };
+        g_quant_colormap = ImPlot::AddColormap("ObsidianQuant", kQuantPalette, 8);
+        g_colormap_initialized = true;
+    }
+    ps.Colormap = g_quant_colormap;
 }
 
 void drawSectionHeader(const char* title, const char* right_hint) {
@@ -183,7 +211,7 @@ void drawSectionHeader(const char* title, const char* right_hint) {
     if (right_hint && right_hint[0] != '\0') {
         const float hint_w = ImGui::CalcTextSize(right_hint).x;
         const float avail = ImGui::GetContentRegionAvail().x;
-        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 8.0f, ImGui::GetCursorPosX() + avail - hint_w));
+        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + dp(8.0f), ImGui::GetCursorPosX() + avail - hint_w));
         ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextMuted);
         ImGui::TextUnformatted(right_hint);
         ImGui::PopStyleColor();
@@ -194,7 +222,7 @@ void drawSectionHeader(const char* title, const char* right_hint) {
 
 void drawPillBadge(const char* text, const ImVec4& accent_color) {
     const ImVec2 txt_sz = ImGui::CalcTextSize(text);
-    const ImVec2 pad(6.0f, 2.0f);
+    const ImVec2 pad(dp(6.0f), dp(2.0f));
     const ImVec2 pos = ImGui::GetCursorScreenPos();
     const ImVec2 end(pos.x + txt_sz.x + pad.x * 2.0f, pos.y + txt_sz.y + pad.y * 2.0f);
 
@@ -204,9 +232,10 @@ void drawPillBadge(const char* text, const ImVec4& accent_color) {
     const ImU32 border = ImGui::ColorConvertFloat4ToU32(
         ImVec4(accent_color.x, accent_color.y, accent_color.z, 0.45f));
     const ImU32 fg = ImGui::ColorConvertFloat4ToU32(accent_color);
+    const float rad = dp(3.0f);
 
-    dl->AddRectFilled(pos, end, bg, 3.0f);
-    dl->AddRect(pos, end, border, 3.0f, 0, 1.0f);
+    dl->AddRectFilled(pos, end, bg, rad);
+    dl->AddRect(pos, end, border, rad, 0, 1.0f);
     dl->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), fg, text);
     ImGui::Dummy(ImVec2(end.x - pos.x, end.y - pos.y));
 }
@@ -218,10 +247,11 @@ void drawKpiCard(const char* id,
                  const ImVec4& accent_color,
                  float width,
                  float height) {
+    const float card_h = (height > 0.0f) ? height : dp(78.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ThemePalette::CardBg);
     ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Hairline);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 9.0f));
-    if (ImGui::BeginChild(id, ImVec2(width, height), ImGuiChildFlags_Borders,
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(12.0f), dp(9.0f)));
+    if (ImGui::BeginChild(id, ImVec2(width, card_h), ImGuiChildFlags_Borders,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         // Subtle 2px top accent bar
         ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -230,7 +260,7 @@ void drawKpiCard(const char* id,
         dl->AddLine(ImVec2(p0.x + 1.0f, p0.y + 1.0f),
                     ImVec2(p0.x + sz.x - 1.0f, p0.y + 1.0f),
                     ImGui::ColorConvertFloat4ToU32(ImVec4(accent_color.x, accent_color.y, accent_color.z, 0.70f)),
-                    2.0f);
+                    std::max(2.0f, dp(2.0f)));
 
         ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
         ImGui::TextUnformatted(label);

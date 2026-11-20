@@ -18,7 +18,7 @@ void drawPhaseRoadmapTab(const AppState& state, float x, float y, float w, float
     ImGui::SetNextWindowSize(ImVec2(w, h));
 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ThemePalette::CanvasBg);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(24.0f), dp(20.0f)));
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                                    ImGuiWindowFlags_NoSavedSettings;
@@ -71,10 +71,10 @@ void drawPhaseRoadmapTab(const AppState& state, float x, float y, float w, float
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ThemePalette::CardBg);
         ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::HairlineBright);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
-        if (ImGui::BeginChild("##RoadmapCard", ImVec2(std::min(760.0f, w - 48.0f), 250.0f), ImGuiChildFlags_Borders)) {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(24.0f), dp(20.0f)));
+        if (ImGui::BeginChild("##RoadmapCard", ImVec2(std::min(dp(760.0f), w - dp(48.0f)), dp(260.0f)), ImGuiChildFlags_Borders)) {
             drawPillBadge(phase_tag, ThemePalette::Amber);
-            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::SameLine(0.0f, dp(10.0f));
             drawPillBadge("DATA PIPELINE CONNECTED", ThemePalette::MintTeal);
             ImGui::Spacing();
 
@@ -119,16 +119,16 @@ void drawToastOverlay(const AppState& state, float viewport_width, float viewpor
     if (state.toast_timer <= 0.0f || state.toast_message.empty()) return;
 
     const ImVec2 txt_sz = ImGui::CalcTextSize(state.toast_message.c_str());
-    const float w = std::min(viewport_width - 40.0f, txt_sz.x + 36.0f);
-    const float h = 38.0f;
-    ImGui::SetNextWindowPos(ImVec2(viewport_width - w - 16.0f, viewport_height - h - 16.0f));
+    const float w = std::min(viewport_width - dp(40.0f), txt_sz.x + dp(36.0f));
+    const float h = dp(38.0f);
+    ImGui::SetNextWindowPos(ImVec2(viewport_width - w - dp(16.0f), viewport_height - h - dp(16.0f)));
     ImGui::SetNextWindowSize(ImVec2(w, h));
 
     const ImVec4 border_col = state.toast_is_error ? ThemePalette::CoralRose : ThemePalette::MintTeal;
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.086f, 0.106f, 0.145f, 0.96f));
     ImGui::PushStyleColor(ImGuiCol_Border, border_col);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 9.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, dp(6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(14.0f), dp(9.0f)));
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                                    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
@@ -150,12 +150,22 @@ void drawToastOverlay(const AppState& state, float viewport_width, float viewpor
 void drawWorkbenchShell(AppState& state, float viewport_width, float viewport_height) {
     const float top_h = drawTopCommandBar(state, viewport_width);
     const float body_y = top_h;
-    const float body_h = std::max(100.0f, viewport_height - body_y);
+    const float body_h = std::max(dp(100.0f), viewport_height - body_y);
 
-    const float left_w = state.left_panel_open ? std::clamp(viewport_width * 0.20f, 260.0f, 320.0f) : 0.0f;
-    const float right_w = state.right_panel_open ? std::clamp(viewport_width * 0.22f, 280.0f, 340.0f) : 0.0f;
+    float left_w = state.left_panel_open ? std::clamp(viewport_width * 0.20f, dp(245.0f), dp(320.0f)) : 0.0f;
+    float right_w = state.right_panel_open ? std::clamp(viewport_width * 0.22f, dp(265.0f), dp(345.0f)) : 0.0f;
+
+    // Guarantee generous center workspace width on smaller viewports
+    const float min_center_w = dp(440.0f);
+    if (viewport_width - left_w - right_w < min_center_w && (left_w + right_w) > 0.0f) {
+        const float avail_sides = std::max(0.0f, viewport_width - min_center_w);
+        const float ratio = avail_sides / (left_w + right_w);
+        left_w *= ratio;
+        right_w *= ratio;
+    }
+
     const float center_x = left_w;
-    const float center_w = std::max(300.0f, viewport_width - left_w - right_w);
+    const float center_w = std::max(dp(260.0f), viewport_width - left_w - right_w);
 
     if (state.left_panel_open) {
         drawDataInspector(state, 0.0f, body_y, left_w, body_h);

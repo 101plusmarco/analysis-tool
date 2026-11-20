@@ -7,14 +7,57 @@
 #include <raylib.h>
 #include <rlImGui.h>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <string>
 
+namespace {
+
+float queryMonitorDpiScale() {
+    const Vector2 dpi = GetWindowScaleDPI();
+    float scale = (dpi.y > 0.1f) ? dpi.y : ((dpi.x > 0.1f) ? dpi.x : 1.0f);
+    return std::clamp(scale, 0.75f, 3.0f);
+}
+
+void fitWindowToMonitor(float dpi_scale) {
+    const int mon = GetCurrentMonitor();
+    const int mon_w = GetMonitorWidth(mon);
+    const int mon_h = GetMonitorHeight(mon);
+    if (mon_w <= 0 || mon_h <= 0) return;
+
+    const int desired_w = static_cast<int>(std::round(1460.0f * dpi_scale));
+    const int desired_h = static_cast<int>(std::round(880.0f * dpi_scale));
+    const int max_w = static_cast<int>(mon_w * 0.92f);
+    const int max_h = static_cast<int>(mon_h * 0.88f);
+
+    const int win_w = std::clamp(desired_w, std::min(920, max_w), max_w);
+    const int win_h = std::clamp(desired_h, std::min(600, max_h), max_h);
+
+    SetWindowSize(win_w, win_h);
+
+    const Vector2 mon_pos = GetMonitorPosition(mon);
+    const int pos_x = static_cast<int>(mon_pos.x) + std::max(0, (mon_w - win_w) / 2);
+    const int pos_y = static_cast<int>(mon_pos.y) + std::max(32, (mon_h - win_h) / 2);
+    SetWindowPosition(pos_x, pos_y);
+
+    const int min_w = std::min(static_cast<int>(std::round(880.0f * dpi_scale)), std::max(640, mon_w - 40));
+    const int min_h = std::min(static_cast<int>(std::round(560.0f * dpi_scale)), std::max(480, mon_h - 80));
+    SetWindowMinSize(min_w, min_h);
+}
+
+} // namespace
+
 int main() {
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
-    InitWindow(1540, 920, "Fiskal's Analysis Tool");
-    SetWindowMinSize(1080, 680);
+    InitWindow(1280, 760, "Fiskal's Analysis Tool");
     SetTargetFPS(60);
+
+    float active_dpi = queryMonitorDpiScale();
+    float user_zoom = 1.0f;
+    float applied_scale = active_dpi * user_zoom;
+    fitWindowToMonitor(active_dpi);
 
     rlImGuiBeginInitImGui();
     ImGuiIO& io = ImGui::GetIO();
@@ -24,7 +67,7 @@ int main() {
     rlImGuiEndInitImGui();
 
     ImPlot::CreateContext();
-    fiskal::ui::applyObsidianTheme();
+    fiskal::ui::applyObsidianTheme(applied_scale);
 
     fiskal::ui::AppState state;
     state.initWithDefaultSample();
@@ -32,6 +75,37 @@ int main() {
     const Color obsidian_clear = {12, 15, 20, 255};
 
     while (!WindowShouldClose()) {
+        // Track Windows DPI changes dynamically (e.g. dragging between monitors)
+        // plus Ctrl +/-/0 manual zoom adjustments.
+        const float current_dpi = queryMonitorDpiScale();
+        bool zoom_changed_by_user = false;
+        const bool ctrl_down = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
+        if (ctrl_down) {
+            if (IsKeyPressed(KEY_EQUAL) || IsKeyPressed(KEY_KP_ADD)) {
+                user_zoom = std::clamp(user_zoom + 0.10f, 0.75f, 1.50f);
+                zoom_changed_by_user = true;
+            } else if (IsKeyPressed(KEY_MINUS) || IsKeyPressed(KEY_KP_SUBTRACT)) {
+                user_zoom = std::clamp(user_zoom - 0.10f, 0.75f, 1.50f);
+                zoom_changed_by_user = true;
+            } else if (IsKeyPressed(KEY_ZERO) || IsKeyPressed(KEY_KP_0)) {
+                user_zoom = 1.0f;
+                zoom_changed_by_user = true;
+            }
+        }
+
+        const float desired_scale = std::clamp(current_dpi * user_zoom, 0.75f, 3.0f);
+        if (std::abs(desired_scale - applied_scale) > 0.01f) {
+            active_dpi = current_dpi;
+            applied_scale = desired_scale;
+            fiskal::ui::applyObsidianTheme(applied_scale);
+            if (zoom_changed_by_user) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "UI Scale: %.0f%% (Windows DPI %.0f%%)",
+                              applied_scale * 100.0f, current_dpi * 100.0f);
+                state.setToast(buf, false, 2.5f);
+            }
+        }
+
         // Native Raylib Drag-and-Drop ingestion (.xlsx, .csv, .tsv, .json)
         if (IsFileDropped()) {
             FilePathList dropped = LoadDroppedFiles();
