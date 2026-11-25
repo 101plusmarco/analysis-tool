@@ -4,6 +4,11 @@
 #include "data/SampleDatasets.h"
 #include "data/Transforms.h"
 #include "quant/DescriptiveStats.h"
+#include "quant/Econometrics.h"
+#include "quant/ForecastModels.h"
+#include "quant/MlForecasters.h"
+#include "quant/ValidationAndSim.h"
+#include "quant/VolatilityModels.h"
 #include "quant/WorkerPool.h"
 
 #include <cstdint>
@@ -24,6 +29,51 @@ enum class WorkspaceTab {
 
 const char* workspaceTabLabel(WorkspaceTab tab) noexcept;
 
+struct ForecastLabState {
+    int active_subtab = 0; // 0=Forecast, 1=Leaderboard, 2=Econometrics, 3=Volatility, 4=MonteCarlo
+    quant::ForecastModelKind active_model = quant::ForecastModelKind::Sarimax;
+    int horizon = 24;
+    int seasonal_period = 1;
+    bool auto_seasonal_period = true;
+    bool use_exogenous = true;
+    bool show_fitted_overlay = true;
+    bool show_kalman_smoother = true;
+    bool show_mc_sample_paths = true;
+
+    quant::SarimaxConfig sarimax_cfg;
+    quant::EtsConfig ets_cfg;
+    quant::ProphetConfig prophet_cfg;
+    quant::KalmanConfig kalman_cfg;
+    quant::ElasticNetConfig enet_cfg;
+    quant::GbdtConfig gbdt_cfg;
+
+    int cv_folds = 3;
+    int cv_horizon = 10;
+
+    int active_vol_model = 1; // 0=EWMA, 1=GARCH(1,1), 2=GJR-GARCH(1,1)
+    double ewma_lambda = 0.94;
+
+    quant::MonteCarloConfig mc_cfg;
+
+    // Cached series snapshot aligned to current results
+    std::string fitted_series_name;
+    uint64_t fitted_pipeline_gen = 0;
+    std::vector<double> hist_x;
+    std::vector<double> hist_y;
+    bool has_date_x = false;
+    double step_x = 1.0;
+
+    // Async compute outputs
+    quant::EconometricDiagnosticsReport econ;
+    quant::ForecastResult active_forecast;
+    quant::LeaderboardReport leaderboard;
+    quant::VolatilityModelResult vol_ewma;
+    quant::VolatilityModelResult vol_garch;
+    quant::VolatilityModelResult vol_gjr;
+    bool vol_converted_from_levels = false;
+    quant::MonteCarloResult mc_result;
+};
+
 struct AppState {
     // Core data
     data::Workbook workbook;
@@ -32,6 +82,10 @@ struct AppState {
     double fitted_boxcox_lambda = 0.5;
     quant::DatasetHealthReport health_report;
     uint64_t pipeline_generation = 0;
+
+    // Phase 2: Forecast Lab state
+    ForecastLabState forecast;
+    uint64_t forecast_job_gen = 0;
 
     // Background worker
     quant::WorkerPool worker;
@@ -72,6 +126,12 @@ struct AppState {
 
     void selectSheet(int index);
     void rebuildWorkingTableAsync();
+
+    // Phase 2 async runners
+    void runForecastAutoFitAsync();
+    void runForecastLeaderboardAsync();
+    void runVolatilitySuiteAsync();
+    void runMonteCarloAsync();
 
     void exportCsvAsync(const std::string& filepath);
     void exportXlsxAsync(const std::string& filepath);

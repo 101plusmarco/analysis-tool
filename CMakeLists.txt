@@ -142,6 +142,12 @@ add_library(fiskal_core STATIC
     src/data/SampleDatasets.cpp
     src/quant/DescriptiveStats.cpp
     src/quant/WorkerPool.cpp
+    src/quant/MathUtils.cpp
+    src/quant/Econometrics.cpp
+    src/quant/ForecastModels.cpp
+    src/quant/VolatilityModels.cpp
+    src/quant/MlForecasters.cpp
+    src/quant/ValidationAndSim.cpp
 )
 target_include_directories(fiskal_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -168,6 +174,7 @@ add_executable(fiskals_analysis_tool
     src/ui/TopCommandBar.cpp
     src/ui/DataInspector.cpp
     src/ui/DataEtlWorkspace.cpp
+    src/ui/ForecastLabWorkspace.cpp
     src/ui/WorkbenchShell.cpp
 )
 target_include_directories(fiskals_analysis_tool PRIVATE
@@ -193,4 +200,10 @@ if(FISKAL_BUILD_TESTS)
     )
     target_link_libraries(fiskal_tests PRIVATE fiskal_core)
     add_test(NAME fiskal_phase1_tests COMMAND fiskal_tests)
+
+    add_executable(fiskal_phase2_tests
+        tests/test_phase2.cpp
+    )
+    target_link_libraries(fiskal_phase2_tests PRIVATE fiskal_core)
+    add_test(NAME fiskal_phase2_tests COMMAND fiskal_phase2_tests)
 endif()

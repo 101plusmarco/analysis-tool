@@ -2,6 +2,7 @@
 
 #include "ui/DataEtlWorkspace.h"
 #include "ui/DataInspector.h"
+#include "ui/ForecastLabWorkspace.h"
 #include "ui/Theme.h"
 #include "ui/TopCommandBar.h"
 
@@ -175,6 +176,11 @@ void drawWorkbenchShell(AppState& state, float viewport_width, float viewport_he
         drawDataEtlCenterWorkspace(state, center_x, body_y, center_w, body_h);
         if (state.right_panel_open) {
             drawDataEtlRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+        }
+    } else if (state.active_tab == WorkspaceTab::ForecastLab) {
+        drawForecastLabCenterWorkspace(state, center_x, body_y, center_w, body_h);
+        if (state.right_panel_open) {
+            drawForecastLabRightPanel(state, center_x + center_w, body_y, right_w, body_h);
         }
     } else {
         drawPhaseRoadmapTab(state, center_x, body_y, center_w + right_w, body_h);

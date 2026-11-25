@@ -5,6 +5,7 @@
 #include "data/Parsers.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <memory>
 
@@ -211,6 +212,432 @@ void AppState::rebuildWorkingTableAsync() {
                 if (target_idx >= 0) {
                     selected_series_name = working_table.columns[static_cast<size_t>(target_idx)].name;
                 }
+            }
+
+            // Refresh Forecast Lab automatically when user is currently viewing it
+            if (active_tab == WorkspaceTab::ForecastLab) {
+                runForecastAutoFitAsync();
+            }
+        });
+}
+
+namespace {
+
+struct ExtractedSeriesBundle {
+    std::string name;
+    std::vector<double> x;
+    std::vector<double> y;
+    std::vector<std::vector<double>> exog;
+    bool has_date = false;
+    double step_x = 1.0;
+    double periods_per_year = 252.0;
+    int inferred_seasonal_period = 1;
+};
+
+ExtractedSeriesBundle extractForecastBundle(const AppState& state) {
+    ExtractedSeriesBundle b;
+    const auto& tbl = state.working_table;
+    const int y_idx = state.activeSeriesColumnIndex();
+    if (y_idx < 0 || tbl.empty()) return b;
+
+    const auto& y_col = tbl.columns[static_cast<size_t>(y_idx)];
+    b.name = y_col.name;
+    const int d_idx = tbl.findDateColumnIndex();
+    b.has_date = (d_idx >= 0);
+
+    std::vector<int> feat_cols;
+    if (state.forecast.use_exogenous) {
+        for (int fi : tbl.findFeatureColumnIndices()) {
+            if (fi != y_idx && feat_cols.size() < 4) feat_cols.push_back(fi);
+        }
+    }
+    b.exog.resize(feat_cols.size());
+
+    const size_t nrows = tbl.rowCount();
+    b.x.reserve(nrows);
+    b.y.reserve(nrows);
+    for (size_t r = 0; r < nrows; ++r) {
+        const double yv = y_col.numeric_values[r];
+        if (!std::isfinite(yv)) continue;
+        const double xv = b.has_date ? tbl.columns[static_cast<size_t>(d_idx)].numeric_values[r]
+                                     : static_cast<double>(r);
+        if (!std::isfinite(xv)) continue;
+
+        bool ex_ok = true;
+        for (int fi : feat_cols) {
+            if (!std::isfinite(tbl.columns[static_cast<size_t>(fi)].numeric_values[r])) {
+                ex_ok = false;
+                break;
+            }
+        }
+        if (!ex_ok) continue;
+
+        b.x.push_back(xv);
+        b.y.push_back(yv);
+        for (size_t c = 0; c < feat_cols.size(); ++c) {
+            b.exog[c].push_back(tbl.columns[static_cast<size_t>(feat_cols[c])].numeric_values[r]);
+        }
+    }
+
+    // Drop exogenous columns if alignment left too few rows; fallback to target-only
+    if (b.y.size() < 16 && !feat_cols.empty()) {
+        b.x.clear();
+        b.y.clear();
+        b.exog.clear();
+        for (size_t r = 0; r < nrows; ++r) {
+            const double yv = y_col.numeric_values[r];
+            const double xv = b.has_date ? tbl.columns[static_cast<size_t>(d_idx)].numeric_values[r]
+                                         : static_cast<double>(r);
+            if (std::isfinite(xv) && std::isfinite(yv)) {
+                b.x.push_back(xv);
+                b.y.push_back(yv);
+            }
+        }
+    }
+
+    if (b.x.size() >= 2) {
+        std::vector<double> dx;
+        dx.reserve(b.x.size() - 1);
+        for (size_t i = 1; i < b.x.size(); ++i) {
+            const double d = b.x[i] - b.x[i - 1];
+            if (d > 0.0) dx.push_back(d);
+        }
+        if (!dx.empty()) {
+            std::sort(dx.begin(), dx.end());
+            b.step_x = dx[dx.size() / 2];
+        }
+    }
+
+    const std::string& freq = state.health_report.inferred_frequency;
+    if (freq == "Daily") {
+        b.periods_per_year = 252.0;
+        b.inferred_seasonal_period = 5;
+    } else if (freq == "Weekly") {
+        b.periods_per_year = 52.0;
+        b.inferred_seasonal_period = 4;
+    } else if (freq == "Monthly") {
+        b.periods_per_year = 12.0;
+        b.inferred_seasonal_period = 12;
+    } else if (freq == "Quarterly") {
+        b.periods_per_year = 4.0;
+        b.inferred_seasonal_period = 4;
+    } else if (freq == "Annual") {
+        b.periods_per_year = 1.0;
+        b.inferred_seasonal_period = 1;
+    }
+    return b;
+}
+
+} // namespace
+
+void AppState::runForecastAutoFitAsync() {
+    auto bundle = extractForecastBundle(*this);
+    if (bundle.y.size() < 12) {
+        setToast("Need at least 12 valid observations in target series to forecast.", true);
+        return;
+    }
+
+    if (forecast.auto_seasonal_period) {
+        forecast.seasonal_period = bundle.inferred_seasonal_period;
+    }
+    const int horizon = std::clamp(forecast.horizon, 2, 180);
+    const int seas = std::max(1, forecast.seasonal_period);
+    const auto kind = forecast.active_model;
+    const auto sar_cfg = forecast.sarimax_cfg;
+    const auto ets_cfg = forecast.ets_cfg;
+    const auto pro_cfg = forecast.prophet_cfg;
+    const auto kal_cfg = forecast.kalman_cfg;
+    const auto en_cfg = forecast.enet_cfg;
+    const auto gb_cfg = forecast.gbdt_cfg;
+    const double ewma_lam = forecast.ewma_lambda;
+    const uint64_t job_gen = ++forecast_job_gen;
+    const uint64_t pipe_gen = pipeline_generation;
+
+    struct FitOutput {
+        ExtractedSeriesBundle bundle;
+        quant::EconometricDiagnosticsReport econ;
+        quant::ForecastResult fc;
+        quant::VolatilityModelResult v_ewma;
+        quant::VolatilityModelResult v_garch;
+        quant::VolatilityModelResult v_gjr;
+        bool vol_from_levels = false;
+    };
+    auto out = std::make_shared<FitOutput>();
+    out->bundle = std::move(bundle);
+
+    worker.submit(
+        std::string("Fitting ") + quant::forecastModelLabel(kind) + " & Diagnostics...",
+        [out, horizon, seas, kind, sar_cfg, ets_cfg, pro_cfg, kal_cfg, en_cfg, gb_cfg, ewma_lam](quant::JobHandle& job) {
+            job.setProgress(0.10f);
+            out->econ = quant::computeEconometricDiagnostics(out->bundle.y, 24);
+            if (job.isCancelled()) return;
+            job.setProgress(0.35f);
+
+            const auto& y = out->bundle.y;
+            const auto& ts = out->bundle.has_date ? out->bundle.x : std::vector<double>{};
+            const auto& ex = out->bundle.exog;
+
+            switch (kind) {
+                case quant::ForecastModelKind::Sarimax: {
+                    auto c = sar_cfg;
+                    c.seasonal_period = seas;
+                    out->fc = quant::fitSarimax(y, horizon, c, ex);
+                    break;
+                }
+                case quant::ForecastModelKind::AutoEts: {
+                    auto c = ets_cfg;
+                    c.seasonal_period = seas;
+                    out->fc = quant::fitAutoEts(y, horizon, c);
+                    break;
+                }
+                case quant::ForecastModelKind::Theta:
+                    out->fc = quant::fitTheta(y, horizon, seas);
+                    break;
+                case quant::ForecastModelKind::ProphetAdditive: {
+                    auto c = pro_cfg;
+                    c.seasonal_period = (seas > 1) ? seas : 12;
+                    out->fc = quant::fitProphetAdditive(y, horizon, c, ex);
+                    break;
+                }
+                case quant::ForecastModelKind::KalmanRts: {
+                    auto c = kal_cfg;
+                    c.seasonal_period = seas;
+                    out->fc = quant::fitKalmanStateSpace(y, horizon, c);
+                    break;
+                }
+                case quant::ForecastModelKind::RegularizedLinear:
+                    out->fc = quant::fitRegularizedLinear(y, horizon, en_cfg, ts, ex);
+                    break;
+                case quant::ForecastModelKind::NativeGbdt:
+                    out->fc = quant::fitNativeGbdt(y, horizon, gb_cfg, ts, ex);
+                    break;
+                case quant::ForecastModelKind::EnsembleStack: {
+                    // Quick ensemble of SARIMA + Auto-ETS + Theta if leaderboard not yet run
+                    auto f1 = quant::fitSarimax(y, horizon, sar_cfg, ex);
+                    auto f2 = quant::fitAutoEts(y, horizon, ets_cfg);
+                    auto f3 = quant::fitTheta(y, horizon, seas);
+                    quant::ForecastResult ens;
+                    ens.model_name = "Ensemble Stack";
+                    ens.kind = quant::ForecastModelKind::EnsembleStack;
+                    std::vector<const quant::ForecastResult*> valid;
+                    if (f1.converged) valid.push_back(&f1);
+                    if (f2.converged) valid.push_back(&f2);
+                    if (f3.converged) valid.push_back(&f3);
+                    if (!valid.empty()) {
+                        ens.point_forecast.assign(static_cast<size_t>(horizon), 0.0);
+                        ens.lower_80.assign(static_cast<size_t>(horizon), 0.0);
+                        ens.upper_80.assign(static_cast<size_t>(horizon), 0.0);
+                        ens.lower_95.assign(static_cast<size_t>(horizon), 0.0);
+                        ens.upper_95.assign(static_cast<size_t>(horizon), 0.0);
+                        const double w = 1.0 / static_cast<double>(valid.size());
+                        for (const auto* f : valid) {
+                            for (int h = 0; h < horizon; ++h) {
+                                ens.point_forecast[static_cast<size_t>(h)] += w * f->point_forecast[static_cast<size_t>(h)];
+                                ens.lower_80[static_cast<size_t>(h)] += w * f->lower_80[static_cast<size_t>(h)];
+                                ens.upper_80[static_cast<size_t>(h)] += w * f->upper_80[static_cast<size_t>(h)];
+                                ens.lower_95[static_cast<size_t>(h)] += w * f->lower_95[static_cast<size_t>(h)];
+                                ens.upper_95[static_cast<size_t>(h)] += w * f->upper_95[static_cast<size_t>(h)];
+                            }
+                        }
+                        ens.param_summary = "Equal Blend (run Leaderboard for CV-optimal weights)";
+                        ens.converged = true;
+                    }
+                    out->fc = std::move(ens);
+                    break;
+                }
+            }
+
+            if (job.isCancelled()) return;
+            job.setProgress(0.75f);
+
+            const auto rets = quant::prepareReturnSeries(y, &out->vol_from_levels);
+            const int vol_h = std::max(horizon, 21);
+            out->v_ewma = quant::fitEwmaVolatility(rets, vol_h, ewma_lam, out->bundle.periods_per_year);
+            out->v_garch = quant::fitGarch11(rets, vol_h, out->bundle.periods_per_year);
+            out->v_gjr = quant::fitGjrGarch11(rets, vol_h, out->bundle.periods_per_year);
+            job.setProgress(0.98f);
+        },
+        [this, job_gen, pipe_gen, out](const quant::JobHandle& job) {
+            if (job_gen != forecast_job_gen || !job.error.empty()) return;
+            forecast.fitted_series_name = out->bundle.name;
+            forecast.fitted_pipeline_gen = pipe_gen;
+            forecast.hist_x = std::move(out->bundle.x);
+            forecast.hist_y = std::move(out->bundle.y);
+            forecast.has_date_x = out->bundle.has_date;
+            forecast.step_x = out->bundle.step_x;
+            forecast.econ = std::move(out->econ);
+            forecast.active_forecast = std::move(out->fc);
+            forecast.vol_ewma = std::move(out->v_ewma);
+            forecast.vol_garch = std::move(out->v_garch);
+            forecast.vol_gjr = std::move(out->v_gjr);
+            forecast.vol_converted_from_levels = out->vol_from_levels;
+            forecast.mc_cfg.periods_per_year = out->bundle.periods_per_year;
+
+            if (!forecast.active_forecast.converged && !forecast.active_forecast.error.empty()) {
+                setToast(forecast.active_forecast.error, true, 5.0f);
+            }
+        });
+}
+
+void AppState::runForecastLeaderboardAsync() {
+    auto bundle = extractForecastBundle(*this);
+    if (bundle.y.size() < 28) {
+        setToast("Need at least 28 finite observations to run Walk-Forward Cross-Validation.", true);
+        return;
+    }
+
+    if (forecast.auto_seasonal_period) {
+        forecast.seasonal_period = bundle.inferred_seasonal_period;
+    }
+
+    quant::LeaderboardConfig lb_cfg;
+    lb_cfg.forecast_horizon = std::clamp(forecast.horizon, 2, 180);
+    lb_cfg.cv_folds = std::clamp(forecast.cv_folds, 1, 5);
+    lb_cfg.cv_horizon = std::clamp(forecast.cv_horizon, 2, 30);
+    lb_cfg.seasonal_period = std::max(1, forecast.seasonal_period);
+    lb_cfg.sarimax_cfg = forecast.sarimax_cfg;
+    lb_cfg.ets_cfg = forecast.ets_cfg;
+    lb_cfg.prophet_cfg = forecast.prophet_cfg;
+    lb_cfg.kalman_cfg = forecast.kalman_cfg;
+    lb_cfg.enet_cfg = forecast.enet_cfg;
+    lb_cfg.gbdt_cfg = forecast.gbdt_cfg;
+
+    const double ewma_lam = forecast.ewma_lambda;
+    const uint64_t job_gen = ++forecast_job_gen;
+    const uint64_t pipe_gen = pipeline_generation;
+
+    struct LbOutput {
+        ExtractedSeriesBundle bundle;
+        quant::EconometricDiagnosticsReport econ;
+        quant::LeaderboardReport lb;
+        quant::VolatilityModelResult v_ewma;
+        quant::VolatilityModelResult v_garch;
+        quant::VolatilityModelResult v_gjr;
+        bool vol_from_levels = false;
+    };
+    auto out = std::make_shared<LbOutput>();
+    out->bundle = std::move(bundle);
+
+    worker.submit(
+        "Running Walk-Forward CV & Model Leaderboard (8 Models)...",
+        [out, lb_cfg, ewma_lam](quant::JobHandle& job) {
+            job.setProgress(0.05f);
+            out->econ = quant::computeEconometricDiagnostics(out->bundle.y, 24);
+            const auto& ts = out->bundle.has_date ? out->bundle.x : std::vector<double>{};
+            out->lb = quant::runWalkForwardLeaderboard(
+                out->bundle.y, lb_cfg, ts, out->bundle.exog,
+                [&job](float p) { job.setProgress(0.08f + 0.80f * p); },
+                &job.cancelled);
+            if (job.isCancelled()) return;
+
+            const auto rets = quant::prepareReturnSeries(out->bundle.y, &out->vol_from_levels);
+            const int vol_h = std::max(lb_cfg.forecast_horizon, 21);
+            out->v_ewma = quant::fitEwmaVolatility(rets, vol_h, ewma_lam, out->bundle.periods_per_year);
+            out->v_garch = quant::fitGarch11(rets, vol_h, out->bundle.periods_per_year);
+            out->v_gjr = quant::fitGjrGarch11(rets, vol_h, out->bundle.periods_per_year);
+            job.setProgress(0.99f);
+        },
+        [this, job_gen, pipe_gen, out](const quant::JobHandle& job) {
+            if (job_gen != forecast_job_gen || !job.error.empty()) return;
+            forecast.fitted_series_name = out->bundle.name;
+            forecast.fitted_pipeline_gen = pipe_gen;
+            forecast.hist_x = std::move(out->bundle.x);
+            forecast.hist_y = std::move(out->bundle.y);
+            forecast.has_date_x = out->bundle.has_date;
+            forecast.step_x = out->bundle.step_x;
+            forecast.econ = std::move(out->econ);
+            forecast.leaderboard = std::move(out->lb);
+            forecast.vol_ewma = std::move(out->v_ewma);
+            forecast.vol_garch = std::move(out->v_garch);
+            forecast.vol_gjr = std::move(out->v_gjr);
+            forecast.vol_converted_from_levels = out->vol_from_levels;
+            forecast.mc_cfg.periods_per_year = out->bundle.periods_per_year;
+
+            if (forecast.leaderboard.ok && !forecast.leaderboard.entries.empty()) {
+                const auto best_kind = forecast.leaderboard.entries.front().kind;
+                if (const auto* best_fc = forecast.leaderboard.findForecast(best_kind)) {
+                    forecast.active_model = best_kind;
+                    forecast.active_forecast = *best_fc;
+                }
+                setToast("Leaderboard complete. Best model: " + forecast.leaderboard.best_model_name, false, 4.5f);
+            } else if (!forecast.leaderboard.error.empty()) {
+                setToast(forecast.leaderboard.error, true, 5.5f);
+            }
+        });
+}
+
+void AppState::runVolatilitySuiteAsync() {
+    auto bundle = extractForecastBundle(*this);
+    if (bundle.y.size() < 20) {
+        setToast("Need at least 20 observations for GARCH/EWMA volatility fitting.", true);
+        return;
+    }
+
+    const int vol_h = std::max(forecast.horizon, 21);
+    const double lam = forecast.ewma_lambda;
+    struct VolOut {
+        quant::VolatilityModelResult ewma;
+        quant::VolatilityModelResult garch;
+        quant::VolatilityModelResult gjr;
+        bool from_levels = false;
+    };
+    auto out = std::make_shared<VolOut>();
+
+    worker.submit(
+        "Fitting EWMA, GARCH(1,1) & GJR-GARCH(1,1)...",
+        [bundle, vol_h, lam, out](quant::JobHandle& job) {
+            const auto rets = quant::prepareReturnSeries(bundle.y, &out->from_levels);
+            job.setProgress(0.20f);
+            out->ewma = quant::fitEwmaVolatility(rets, vol_h, lam, bundle.periods_per_year);
+            job.setProgress(0.55f);
+            out->garch = quant::fitGarch11(rets, vol_h, bundle.periods_per_year);
+            job.setProgress(0.85f);
+            out->gjr = quant::fitGjrGarch11(rets, vol_h, bundle.periods_per_year);
+        },
+        [this, out](const quant::JobHandle& job) {
+            if (!job.error.empty()) return;
+            forecast.vol_ewma = std::move(out->ewma);
+            forecast.vol_garch = std::move(out->garch);
+            forecast.vol_gjr = std::move(out->gjr);
+            forecast.vol_converted_from_levels = out->from_levels;
+            setToast("Updated EWMA / GARCH / GJR-GARCH volatility cones.", false, 3.0f);
+        });
+}
+
+void AppState::runMonteCarloAsync() {
+    auto bundle = extractForecastBundle(*this);
+    if (bundle.y.size() < 12) {
+        setToast("Need at least 12 observations for Monte Carlo simulation.", true);
+        return;
+    }
+
+    quant::MonteCarloConfig cfg = forecast.mc_cfg;
+    cfg.horizon = std::clamp(forecast.horizon, 2, 252);
+    cfg.periods_per_year = bundle.periods_per_year;
+
+    auto out = std::make_shared<quant::MonteCarloResult>();
+    worker.submit(
+        "Simulating " + std::to_string(cfg.num_paths) + " Monte Carlo Paths...",
+        [bundle, cfg, out](quant::JobHandle& job) {
+            *out = quant::runMonteCarloSimulation(
+                bundle.y, cfg,
+                [&job](float p) { job.setProgress(p); },
+                &job.cancelled);
+        },
+        [this, bundle, out](const quant::JobHandle& job) {
+            if (!job.error.empty()) return;
+            forecast.mc_result = std::move(*out);
+            if (forecast.hist_y.empty()) {
+                forecast.hist_x = bundle.x;
+                forecast.hist_y = bundle.y;
+                forecast.has_date_x = bundle.has_date;
+                forecast.step_x = bundle.step_x;
+                forecast.fitted_series_name = bundle.name;
+            }
+            if (forecast.mc_result.ok) {
+                setToast("Simulated " + std::to_string(forecast.mc_result.num_paths) + " stress paths.", false, 3.0f);
+            } else if (!forecast.mc_result.error.empty()) {
+                setToast(forecast.mc_result.error, true, 5.0f);
             }
         });
 }
