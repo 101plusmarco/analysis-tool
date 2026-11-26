@@ -47,6 +47,16 @@ void fitWindowToMonitor(float dpi_scale) {
     SetWindowMinSize(min_w, min_h);
 }
 
+float computeEffectiveScale(float dpi_scale, float user_zoom, int screen_w) {
+    // On high Windows DPI scaling with compact logical widths (e.g. 1080p @ 150% = 1280 logical px),
+    // gently dampen scale so labels and panels never overflow off-screen.
+    const float logical_w = (dpi_scale > 0.1f) ? (static_cast<float>(screen_w) / dpi_scale) : static_cast<float>(screen_w);
+    const float viewport_fit = (logical_w > 100.0f && logical_w < 1360.0f)
+                                   ? std::clamp(logical_w / 1360.0f, 0.80f, 1.0f)
+                                   : 1.0f;
+    return std::clamp(dpi_scale * viewport_fit * user_zoom, 0.72f, 2.75f);
+}
+
 } // namespace
 
 int main() {
@@ -56,8 +66,8 @@ int main() {
 
     float active_dpi = queryMonitorDpiScale();
     float user_zoom = 1.0f;
-    float applied_scale = active_dpi * user_zoom;
     fitWindowToMonitor(active_dpi);
+    float applied_scale = computeEffectiveScale(active_dpi, user_zoom, GetScreenWidth());
 
     rlImGuiBeginInitImGui();
     ImGuiIO& io = ImGui::GetIO();
@@ -93,8 +103,8 @@ int main() {
             }
         }
 
-        const float desired_scale = std::clamp(current_dpi * user_zoom, 0.75f, 3.0f);
-        if (std::abs(desired_scale - applied_scale) > 0.01f) {
+        const float desired_scale = computeEffectiveScale(current_dpi, user_zoom, GetScreenWidth());
+        if (std::abs(desired_scale - applied_scale) > 0.015f) {
             active_dpi = current_dpi;
             applied_scale = desired_scale;
             fiskal::ui::applyObsidianTheme(applied_scale);

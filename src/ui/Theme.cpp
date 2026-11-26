@@ -57,8 +57,8 @@ void loadObsidianFonts() {
     cfg.PixelSnapH = true;
 
     if (!ui_font_path.empty()) {
-        g_fonts.ui_regular = io.Fonts->AddFontFromFileTTF(ui_font_path.c_str(), 15.5f, &cfg);
-        g_fonts.ui_heading = io.Fonts->AddFontFromFileTTF(ui_font_path.c_str(), 18.0f, &cfg);
+        g_fonts.ui_regular = io.Fonts->AddFontFromFileTTF(ui_font_path.c_str(), 13.5f, &cfg);
+        g_fonts.ui_heading = io.Fonts->AddFontFromFileTTF(ui_font_path.c_str(), 15.5f, &cfg);
     }
     if (!g_fonts.ui_regular) {
         g_fonts.ui_regular = io.Fonts->AddFontDefault();
@@ -66,8 +66,8 @@ void loadObsidianFonts() {
     }
 
     if (!mono_font_path.empty()) {
-        g_fonts.mono_regular = io.Fonts->AddFontFromFileTTF(mono_font_path.c_str(), 14.0f, &cfg);
-        g_fonts.mono_kpi = io.Fonts->AddFontFromFileTTF(mono_font_path.c_str(), 20.0f, &cfg);
+        g_fonts.mono_regular = io.Fonts->AddFontFromFileTTF(mono_font_path.c_str(), 12.5f, &cfg);
+        g_fonts.mono_kpi = io.Fonts->AddFontFromFileTTF(mono_font_path.c_str(), 16.5f, &cfg);
     }
     if (!g_fonts.mono_regular) {
         g_fonts.mono_regular = g_fonts.ui_regular;
@@ -82,13 +82,13 @@ void applyObsidianTheme(float scale) {
     // live DPI / zoom changes never compound padding or spacing.
     ImGuiStyle& st = ImGui::GetStyle();
     st = ImGuiStyle();
-    st.WindowPadding = ImVec2(12.0f, 10.0f);
-    st.FramePadding = ImVec2(9.0f, 5.0f);
-    st.CellPadding = ImVec2(8.0f, 4.0f);
-    st.ItemSpacing = ImVec2(8.0f, 6.0f);
-    st.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
-    st.ScrollbarSize = 10.0f;
-    st.GrabMinSize = 8.0f;
+    st.WindowPadding = ImVec2(10.0f, 8.0f);
+    st.FramePadding = ImVec2(7.0f, 4.0f);
+    st.CellPadding = ImVec2(6.0f, 3.0f);
+    st.ItemSpacing = ImVec2(6.0f, 5.0f);
+    st.ItemInnerSpacing = ImVec2(5.0f, 3.0f);
+    st.ScrollbarSize = 9.0f;
+    st.GrabMinSize = 7.0f;
 
     st.WindowRounding = 0.0f;
     st.ChildRounding = 6.0f;
@@ -247,10 +247,10 @@ void drawKpiCard(const char* id,
                  const ImVec4& accent_color,
                  float width,
                  float height) {
-    const float card_h = (height > 0.0f) ? height : dp(78.0f);
+    const float card_h = (height > 0.0f) ? height : dp(72.0f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ThemePalette::CardBg);
     ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Hairline);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(12.0f), dp(9.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(10.0f), dp(7.0f)));
     if (ImGui::BeginChild(id, ImVec2(width, card_h), ImGuiChildFlags_Borders,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         // Subtle 2px top accent bar
@@ -262,15 +262,26 @@ void drawKpiCard(const char* id,
                     ImGui::ColorConvertFloat4ToU32(ImVec4(accent_color.x, accent_color.y, accent_color.z, 0.70f)),
                     std::max(2.0f, dp(2.0f)));
 
+        const float inner_w = ImGui::GetContentRegionAvail().x;
         ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
         ImGui::TextUnformatted(label);
         ImGui::PopStyleColor();
 
-        if (appFonts().mono_kpi) ImGui::PushFont(appFonts().mono_kpi);
+        // Step down from mono_kpi to mono_regular when KPI value is wider than the card
+        ImFont* val_font = appFonts().mono_kpi;
+        if (val_font) {
+            ImGui::PushFont(val_font);
+            const float val_w = ImGui::CalcTextSize(value.c_str()).x;
+            ImGui::PopFont();
+            if (val_w > inner_w && appFonts().mono_regular) {
+                val_font = appFonts().mono_regular;
+            }
+        }
+        if (val_font) ImGui::PushFont(val_font);
         ImGui::PushStyleColor(ImGuiCol_Text, accent_color);
         ImGui::TextUnformatted(value.c_str());
         ImGui::PopStyleColor();
-        if (appFonts().mono_kpi) ImGui::PopFont();
+        if (val_font) ImGui::PopFont();
 
         if (!subtext.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextMuted);
@@ -279,6 +290,9 @@ void drawKpiCard(const char* id,
         }
     }
     ImGui::EndChild();
+    if (ImGui::IsItemHovered() && (!value.empty() || !subtext.empty())) {
+        ImGui::SetTooltip("%s\n%s%s%s", label, value.c_str(), subtext.empty() ? "" : "\n", subtext.c_str());
+    }
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(2);
 }

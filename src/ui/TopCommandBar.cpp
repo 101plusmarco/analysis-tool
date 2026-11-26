@@ -12,7 +12,7 @@
 namespace fiskal::ui {
 
 float drawTopCommandBar(AppState& state, float viewport_width) {
-    const float bar_height = dp(86.0f);
+    const float bar_height = ImGui::GetFrameHeightWithSpacing() * 2.0f + dp(20.0f);
 
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
     ImGui::SetNextWindowSize(ImVec2(viewport_width, bar_height));
@@ -109,9 +109,9 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
         }
 
         // Right-aligned source badge & panel toggles (gracefully hides badge on narrow screens)
-        const float toggle_btn_w = dp(78.0f);
-        const float toggles_w = toggle_btn_w * 2.0f + dp(6.0f);
-        const float right_margin = dp(14.0f);
+        const float toggle_btn_w = dp(70.0f);
+        const float toggles_w = toggle_btn_w * 2.0f + dp(5.0f);
+        const float right_margin = dp(12.0f);
         const float toggles_start_x = viewport_width - toggles_w - right_margin;
 
         const std::string source_badge = "Drop .xlsx/.csv/.json  |  " + state.workbook.source_name;
