@@ -214,9 +214,13 @@ void AppState::rebuildWorkingTableAsync() {
                 }
             }
 
-            // Refresh Forecast Lab automatically when user is currently viewing it
+            // Refresh active analytical tab automatically when dataset changes
             if (active_tab == WorkspaceTab::ForecastLab) {
                 runForecastAutoFitAsync();
+            } else if (active_tab == WorkspaceTab::RiskFactors) {
+                runRiskAndFactorsAsync();
+            } else if (active_tab == WorkspaceTab::PortfolioStatArb) {
+                runPortfolioAndStatArbAsync();
             }
         });
 }
@@ -640,6 +644,327 @@ void AppState::runMonteCarloAsync() {
                 setToast(forecast.mc_result.error, true, 5.0f);
             }
         });
+}
+
+namespace {
+
+double inferPeriodsPerYear(const std::string& freq) {
+    if (freq == "Daily") return 252.0;
+    if (freq == "Weekly") return 52.0;
+    if (freq == "Monthly") return 12.0;
+    if (freq == "Quarterly") return 4.0;
+    if (freq == "Annual") return 1.0;
+    return 252.0;
+}
+
+struct MultiAssetExtract {
+    std::vector<std::string> names;
+    std::vector<double> price_x;
+    std::vector<double> ret_x;
+    std::vector<std::string> ret_dates;
+    bool has_date = false;
+    std::vector<std::vector<double>> prices;  // [asset][row]
+    Eigen::MatrixXd returns_T_x_N;            // T x N simple returns
+    double periods_per_year = 252.0;
+};
+
+MultiAssetExtract extractMultiAssetMatrix(const AppState& state) {
+    MultiAssetExtract out;
+    const auto& tbl = state.working_table;
+    if (tbl.empty()) return out;
+
+    const int d_idx = tbl.findDateColumnIndex();
+    out.has_date = (d_idx >= 0);
+    out.periods_per_year = inferPeriodsPerYear(state.health_report.inferred_frequency);
+
+    // Collect numeric columns (target + features, capped to 16 for responsive compute)
+    std::vector<int> cols;
+    const int tgt = state.activeSeriesColumnIndex();
+    if (tgt >= 0) cols.push_back(tgt);
+    for (int ci : tbl.findNumericColumnIndices()) {
+        if (ci != tgt && cols.size() < 16) cols.push_back(ci);
+    }
+    if (cols.empty()) return out;
+
+    const size_t nrows = tbl.rowCount();
+    std::vector<size_t> valid_rows;
+    valid_rows.reserve(nrows);
+    for (size_t r = 0; r < nrows; ++r) {
+        if (out.has_date && !std::isfinite(tbl.columns[static_cast<size_t>(d_idx)].numeric_values[r])) continue;
+        bool ok = true;
+        for (int ci : cols) {
+            if (!std::isfinite(tbl.columns[static_cast<size_t>(ci)].numeric_values[r])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) valid_rows.push_back(r);
+    }
+
+    // Fallback: if strict intersection leaves < 12 rows, just use target column alone
+    if (valid_rows.size() < 12 && cols.size() > 1) {
+        cols.resize(1);
+        valid_rows.clear();
+        for (size_t r = 0; r < nrows; ++r) {
+            if (out.has_date && !std::isfinite(tbl.columns[static_cast<size_t>(d_idx)].numeric_values[r])) continue;
+            if (std::isfinite(tbl.columns[static_cast<size_t>(cols[0])].numeric_values[r])) valid_rows.push_back(r);
+        }
+    }
+    if (valid_rows.size() < 6) return out;
+
+    const size_t N = cols.size();
+    const size_t M = valid_rows.size();
+    out.names.resize(N);
+    out.prices.assign(N, std::vector<double>(M));
+    out.price_x.resize(M);
+
+    for (size_t c = 0; c < N; ++c) {
+        out.names[c] = tbl.columns[static_cast<size_t>(cols[c])].name;
+    }
+    for (size_t i = 0; i < M; ++i) {
+        const size_t r = valid_rows[i];
+        out.price_x[i] = out.has_date ? tbl.columns[static_cast<size_t>(d_idx)].numeric_values[r]
+                                      : static_cast<double>(i);
+        for (size_t c = 0; c < N; ++c) {
+            out.prices[c][i] = tbl.columns[static_cast<size_t>(cols[c])].numeric_values[r];
+        }
+    }
+
+    // Detect whether series are price levels (all positive and max > 1.5) or already returns
+    bool convert_levels = false;
+    std::vector<bool> col_is_level(N, false);
+    for (size_t c = 0; c < N; ++c) {
+        bool all_pos = true;
+        double mx = out.prices[c][0], mn = out.prices[c][0];
+        for (double v : out.prices[c]) {
+            if (v <= 0.0) all_pos = false;
+            mx = std::max(mx, v);
+            mn = std::min(mn, v);
+        }
+        col_is_level[c] = all_pos && (mx > 1.5 || mn > 0.5);
+        if (col_is_level[c]) convert_levels = true;
+    }
+
+    const size_t T = convert_levels ? (M - 1) : M;
+    out.returns_T_x_N.resize(static_cast<Eigen::Index>(T), static_cast<Eigen::Index>(N));
+    out.ret_x.resize(T);
+    out.ret_dates.resize(T);
+
+    for (size_t t = 0; t < T; ++t) {
+        const size_t src = convert_levels ? (t + 1) : t;
+        out.ret_x[t] = out.price_x[src];
+        out.ret_dates[t] = out.has_date ? data::formatUtcDate(out.price_x[src]) : ("t=" + std::to_string(src + 1));
+        for (size_t c = 0; c < N; ++c) {
+            double r_val = out.prices[c][src];
+            if (col_is_level[c]) {
+                r_val = (out.prices[c][src] - out.prices[c][src - 1]) / std::max(out.prices[c][src - 1], 1e-12);
+            }
+            out.returns_T_x_N(static_cast<Eigen::Index>(t), static_cast<Eigen::Index>(c)) = r_val;
+        }
+    }
+
+    return out;
+}
+
+} // namespace
+
+void AppState::runRiskAndFactorsAsync() {
+    auto bundle = extractMultiAssetMatrix(*this);
+    if (bundle.returns_T_x_N.rows() < 12 || bundle.names.empty()) {
+        setToast("Need at least 12 valid observations for Risk & Factor analytics.", true);
+        return;
+    }
+
+    // Choose benchmark column (user selected or second numeric column if available)
+    int bench_idx = -1;
+    if (!risk.benchmark_col_name.empty()) {
+        for (size_t i = 0; i < bundle.names.size(); ++i) {
+            if (bundle.names[i] == risk.benchmark_col_name) {
+                bench_idx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    if (bench_idx < 0 && bundle.names.size() >= 2) {
+        bench_idx = 1;
+        risk.benchmark_col_name = bundle.names[1];
+    }
+
+    const double rf = risk.risk_free_annual;
+    const int capm_win = risk.capm_window;
+    const uint64_t job_gen = ++risk_job_gen;
+    const uint64_t pipe_gen = pipeline_generation;
+
+    // Use optimized portfolio weights for crisis replay if available & matching, else equal weights
+    std::vector<double> stress_weights;
+    if (portfolio.opt_suite.ok && portfolio.opt_suite.asset_names == bundle.names &&
+        portfolio.opt_suite.max_sharpe.weights.size() == bundle.names.size()) {
+        stress_weights = portfolio.opt_suite.max_sharpe.weights;
+    } else {
+        stress_weights.assign(bundle.names.size(), 1.0 / static_cast<double>(bundle.names.size()));
+    }
+
+    struct RiskOut {
+        MultiAssetExtract bundle;
+        quant::PerformanceMetrics perf;
+        quant::TailRiskReport tail;
+        std::vector<quant::CrisisStressScenario> crisis;
+        quant::FactorRegressionReport factor_reg;
+        quant::CapmRollingReport capm;
+    };
+    auto out = std::make_shared<RiskOut>();
+    out->bundle = std::move(bundle);
+
+    worker.submit(
+        "Computing Institutional Risk Tearsheet, EVT VaR & Factor Attribution...",
+        [out, bench_idx, rf, capm_win, stress_weights](quant::JobHandle& job) {
+            const auto& R = out->bundle.returns_T_x_N;
+            const Eigen::Index T = R.rows();
+            const size_t N = out->bundle.names.size();
+
+            std::vector<double> tgt_ret(static_cast<size_t>(T));
+            for (Eigen::Index t = 0; t < T; ++t) tgt_ret[static_cast<size_t>(t)] = R(t, 0);
+
+            std::vector<double> bench_ret;
+            if (bench_idx >= 0 && bench_idx < static_cast<int>(N)) {
+                bench_ret.resize(static_cast<size_t>(T));
+                for (Eigen::Index t = 0; t < T; ++t) bench_ret[static_cast<size_t>(t)] = R(t, bench_idx);
+            }
+
+            job.setProgress(0.20f);
+            out->perf = quant::computePerformanceTearsheet(
+                tgt_ret, bench_ret, out->bundle.ret_dates, out->bundle.periods_per_year, rf);
+
+            job.setProgress(0.45f);
+            out->tail = quant::computeTailRiskSuite(tgt_ret);
+
+            job.setProgress(0.65f);
+            std::vector<double> ann_vols(N, 0.16);
+            for (size_t c = 0; c < N; ++c) {
+                const double m = R.col(static_cast<Eigen::Index>(c)).mean();
+                const double v = (R.col(static_cast<Eigen::Index>(c)).array() - m).square().sum() / std::max<double>(1.0, static_cast<double>(T - 1));
+                ann_vols[c] = std::sqrt(std::max(v, 0.0) * out->bundle.periods_per_year);
+            }
+            out->crisis = quant::runHistoricalCrisisReplay(out->bundle.names, stress_weights, ann_vols);
+
+            job.setProgress(0.80f);
+            if (bench_idx >= 0 && bench_idx < static_cast<int>(N) && bench_idx != 0) {
+                out->capm = quant::runCapmAnalysis(
+                    out->bundle.names[0], tgt_ret,
+                    out->bundle.names[static_cast<size_t>(bench_idx)], bench_ret,
+                    capm_win, out->bundle.periods_per_year, rf);
+            }
+
+            if (N >= 2) {
+                std::vector<std::string> fnames;
+                std::vector<std::vector<double>> fcols;
+                for (size_t c = 1; c < N; ++c) {
+                    fnames.push_back(out->bundle.names[c]);
+                    std::vector<double> fc(static_cast<size_t>(T));
+                    for (Eigen::Index t = 0; t < T; ++t) fc[static_cast<size_t>(t)] = R(t, static_cast<Eigen::Index>(c));
+                    fcols.push_back(std::move(fc));
+                }
+                out->factor_reg = quant::runFactorRegression(
+                    out->bundle.names[0], tgt_ret, fnames, fcols, out->bundle.periods_per_year, rf);
+            }
+            job.setProgress(0.98f);
+        },
+        [this, job_gen, pipe_gen, out](const quant::JobHandle& job) {
+            if (job_gen != risk_job_gen || !job.error.empty()) return;
+            risk.fitted_pipeline_gen = pipe_gen;
+            risk.target_name = out->bundle.names.front();
+            risk.ret_x = std::move(out->bundle.ret_x);
+            risk.has_date_x = out->bundle.has_date;
+            risk.perf = std::move(out->perf);
+            risk.tail_risk = std::move(out->tail);
+            risk.crisis_scenarios = std::move(out->crisis);
+            risk.factor_reg = std::move(out->factor_reg);
+            risk.capm = std::move(out->capm);
+        });
+}
+
+void AppState::runPortfolioAndStatArbAsync() {
+    auto bundle = extractMultiAssetMatrix(*this);
+    if (bundle.names.size() < 2 || bundle.returns_T_x_N.rows() < 12) {
+        setToast("Need at least 2 numeric asset columns and 12 observations for Portfolio & Stat-Arb.", true);
+        return;
+    }
+
+    const auto cov_method = portfolio.cov_method;
+    const auto constraints = portfolio.constraints;
+    const auto bl_views = portfolio.bl_views;
+    const int glags = portfolio.granger_lags;
+    const int xcorr_lag = portfolio.xcorr_max_lag;
+    const uint64_t job_gen = ++portfolio_job_gen;
+    const uint64_t pipe_gen = pipeline_generation;
+
+    struct PortOut {
+        MultiAssetExtract bundle;
+        quant::PortfolioOptimizationSuite opt;
+        quant::StatArbScanReport arb;
+        quant::CrossCorrelationResult xcorr;
+    };
+    auto out = std::make_shared<PortOut>();
+    out->bundle = std::move(bundle);
+
+    worker.submit(
+        "Running Portfolio Optimizers (Markowitz/BL/ERC/HRP/CVaR) & Stat-Arb Scanner...",
+        [out, cov_method, constraints, bl_views, glags, xcorr_lag](quant::JobHandle& job) {
+            job.setProgress(0.15f);
+            out->opt = quant::runFullPortfolioSuite(
+                out->bundle.names, out->bundle.returns_T_x_N,
+                cov_method, constraints, bl_views, out->bundle.periods_per_year);
+
+            if (job.isCancelled()) return;
+            job.setProgress(0.65f);
+            out->arb = quant::scanStatArbPairs(out->bundle.names, out->bundle.prices, glags);
+
+            job.setProgress(0.88f);
+            if (out->arb.ok && !out->arb.pairs.empty()) {
+                const auto& p0 = out->arb.pairs.front();
+                const Eigen::Index T = out->bundle.returns_T_x_N.rows();
+                std::vector<double> rx(static_cast<size_t>(T)), ry(static_cast<size_t>(T));
+                for (Eigen::Index t = 0; t < T; ++t) {
+                    rx[static_cast<size_t>(t)] = out->bundle.returns_T_x_N(t, p0.idx_a);
+                    ry[static_cast<size_t>(t)] = out->bundle.returns_T_x_N(t, p0.idx_b);
+                }
+                out->xcorr = quant::computeCrossCorrelation(p0.asset_a, rx, p0.asset_b, ry, xcorr_lag);
+            }
+            job.setProgress(0.99f);
+        },
+        [this, job_gen, pipe_gen, out](const quant::JobHandle& job) {
+            if (job_gen != portfolio_job_gen || !job.error.empty()) return;
+            portfolio.fitted_pipeline_gen = pipe_gen;
+            portfolio.price_x = std::move(out->bundle.price_x);
+            portfolio.has_date_x = out->bundle.has_date;
+            portfolio.opt_suite = std::move(out->opt);
+            portfolio.stat_arb = std::move(out->arb);
+            portfolio.xcorr = std::move(out->xcorr);
+            portfolio.selected_pair_idx = 0;
+
+            if (!portfolio.opt_suite.ok && !portfolio.opt_suite.error.empty()) {
+                setToast(portfolio.opt_suite.error, true, 5.0f);
+            }
+        });
+}
+
+void AppState::updateSelectedPairCrossCorr() {
+    const auto& pairs = portfolio.stat_arb.pairs;
+    if (pairs.empty()) return;
+    const int idx = std::clamp(portfolio.selected_pair_idx, 0, static_cast<int>(pairs.size()) - 1);
+    const auto& pr = pairs[static_cast<size_t>(idx)];
+    const auto bundle = extractMultiAssetMatrix(*this);
+    if (pr.idx_a < 0 || pr.idx_b < 0 ||
+        pr.idx_a >= bundle.returns_T_x_N.cols() || pr.idx_b >= bundle.returns_T_x_N.cols()) {
+        return;
+    }
+    const Eigen::Index T = bundle.returns_T_x_N.rows();
+    std::vector<double> rx(static_cast<size_t>(T)), ry(static_cast<size_t>(T));
+    for (Eigen::Index t = 0; t < T; ++t) {
+        rx[static_cast<size_t>(t)] = bundle.returns_T_x_N(t, pr.idx_a);
+        ry[static_cast<size_t>(t)] = bundle.returns_T_x_N(t, pr.idx_b);
+    }
+    portfolio.xcorr = quant::computeCrossCorrelation(pr.asset_a, rx, pr.asset_b, ry, portfolio.xcorr_max_lag);
 }
 
 void AppState::exportCsvAsync(const std::string& filepath) {

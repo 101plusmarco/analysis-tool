@@ -5,8 +5,12 @@
 #include "data/Transforms.h"
 #include "quant/DescriptiveStats.h"
 #include "quant/Econometrics.h"
+#include "quant/FactorAnalysis.h"
 #include "quant/ForecastModels.h"
 #include "quant/MlForecasters.h"
+#include "quant/PortfolioOpt.h"
+#include "quant/RiskAnalytics.h"
+#include "quant/StatArb.h"
 #include "quant/ValidationAndSim.h"
 #include "quant/VolatilityModels.h"
 #include "quant/WorkerPool.h"
@@ -74,6 +78,50 @@ struct ForecastLabState {
     quant::MonteCarloResult mc_result;
 };
 
+struct RiskFactorsState {
+    int active_subtab = 0; // 0=Performance & DD, 1=Tail Risk VaR/CVaR, 2=Crisis Stress, 3=Factor & CAPM
+    double risk_free_annual = 0.04;
+    int capm_window = 60;
+    std::string benchmark_col_name;
+
+    uint64_t fitted_pipeline_gen = 0;
+    std::string target_name;
+    std::vector<double> ret_x;
+    bool has_date_x = false;
+
+    quant::PerformanceMetrics perf;
+    quant::TailRiskReport tail_risk;
+    std::vector<quant::CrisisStressScenario> crisis_scenarios;
+    quant::FactorRegressionReport factor_reg;
+    quant::CapmRollingReport capm;
+};
+
+struct PortfolioStatArbState {
+    int active_subtab = 0; // 0=Frontier & Weights, 1=Cov/PCA/Heatmap, 2=Pairs Scanner, 3=Lead-Lag & Granger
+    quant::CovarianceMethod cov_method = quant::CovarianceMethod::LedoitWolf;
+    quant::PortfolioConstraints constraints;
+    int active_strategy = 1; // 0=MinVar, 1=MaxSharpe, 2=TargetRet, 3=BL, 4=ERC, 5=HRP, 6=MinCVaR
+
+    // Interactive Black-Litterman views
+    std::vector<quant::BlackLittermanView> bl_views;
+    int new_view_asset = 0;
+    int new_view_rel_asset = -1;
+    double new_view_return = 0.12;
+    double new_view_conf = 0.70;
+
+    // Stat-Arb controls
+    int granger_lags = 3;
+    int selected_pair_idx = 0;
+    int xcorr_max_lag = 20;
+
+    uint64_t fitted_pipeline_gen = 0;
+    std::vector<double> price_x;
+    bool has_date_x = false;
+    quant::PortfolioOptimizationSuite opt_suite;
+    quant::StatArbScanReport stat_arb;
+    quant::CrossCorrelationResult xcorr;
+};
+
 struct AppState {
     // Core data
     data::Workbook workbook;
@@ -86,6 +134,12 @@ struct AppState {
     // Phase 2: Forecast Lab state
     ForecastLabState forecast;
     uint64_t forecast_job_gen = 0;
+
+    // Phase 3: Risk & Factors + Portfolio & Stat-Arb state
+    RiskFactorsState risk;
+    uint64_t risk_job_gen = 0;
+    PortfolioStatArbState portfolio;
+    uint64_t portfolio_job_gen = 0;
 
     // Background worker
     quant::WorkerPool worker;
@@ -132,6 +186,11 @@ struct AppState {
     void runForecastLeaderboardAsync();
     void runVolatilitySuiteAsync();
     void runMonteCarloAsync();
+
+    // Phase 3 async runners
+    void runRiskAndFactorsAsync();
+    void runPortfolioAndStatArbAsync();
+    void updateSelectedPairCrossCorr();
 
     void exportCsvAsync(const std::string& filepath);
     void exportXlsxAsync(const std::string& filepath);
