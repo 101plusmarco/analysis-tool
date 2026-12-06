@@ -3,15 +3,18 @@
 #include "data/Dataset.h"
 #include "data/SampleDatasets.h"
 #include "data/Transforms.h"
+#include "quant/CorporateFinance.h"
 #include "quant/DescriptiveStats.h"
 #include "quant/Econometrics.h"
 #include "quant/FactorAnalysis.h"
 #include "quant/ForecastModels.h"
+#include "quant/FpaAnalytics.h"
 #include "quant/MlForecasters.h"
 #include "quant/PortfolioOpt.h"
 #include "quant/RiskAnalytics.h"
 #include "quant/StatArb.h"
 #include "quant/ValidationAndSim.h"
+#include "quant/ValuationDcf.h"
 #include "quant/VolatilityModels.h"
 #include "quant/WorkerPool.h"
 
@@ -122,6 +125,27 @@ struct PortfolioStatArbState {
     quant::CrossCorrelationResult xcorr;
 };
 
+struct CorporateDcfState {
+    int active_subtab = 0; // 0=Statements & Forensics, 1=DCF & Sensitivity, 2=Monte Carlo DCF, 3=FP&A Waterfall & SaaS
+    uint64_t synced_pipeline_gen = 0;
+    bool using_fallback_sample = false;
+
+    quant::CorporateAnalysisReport corp;
+    quant::WaccInputs wacc_in;
+    quant::DcfAssumptions dcf_in;
+    quant::DcfValuationResult dcf_val;
+    quant::DcfSensitivityGrid sensitivity;
+    quant::MonteCarloDcfConfig mc_dcf_cfg;
+    quant::MonteCarloDcfResult mc_dcf_res;
+
+    quant::BudgetVarianceInputs waterfall_in;
+    quant::BudgetWaterfallReport waterfall_rep;
+    quant::BreakEvenInputs breakeven_in;
+    quant::BreakEvenReport breakeven_rep;
+    quant::SaasUnitInputs saas_in;
+    quant::SaasUnitEconomicsReport saas_rep;
+};
+
 struct AppState {
     // Core data
     data::Workbook workbook;
@@ -140,6 +164,10 @@ struct AppState {
     uint64_t risk_job_gen = 0;
     PortfolioStatArbState portfolio;
     uint64_t portfolio_job_gen = 0;
+
+    // Phase 4: Corporate Finance, DCF & FP&A state
+    CorporateDcfState corporate;
+    uint64_t mc_dcf_job_gen = 0;
 
     // Background worker
     quant::WorkerPool worker;
@@ -191,6 +219,11 @@ struct AppState {
     void runRiskAndFactorsAsync();
     void runPortfolioAndStatArbAsync();
     void updateSelectedPairCrossCorr();
+
+    // Phase 4 runners
+    void syncCorporateFromWorkbook();
+    void recomputeCorporateAndDcf();
+    void runMonteCarloDcfAsync();
 
     void exportCsvAsync(const std::string& filepath);
     void exportXlsxAsync(const std::string& filepath);

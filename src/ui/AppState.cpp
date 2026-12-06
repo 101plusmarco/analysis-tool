@@ -221,6 +221,8 @@ void AppState::rebuildWorkingTableAsync() {
                 runRiskAndFactorsAsync();
             } else if (active_tab == WorkspaceTab::PortfolioStatArb) {
                 runPortfolioAndStatArbAsync();
+            } else if (active_tab == WorkspaceTab::CorporateDcf) {
+                syncCorporateFromWorkbook();
             }
         });
 }
@@ -965,6 +967,109 @@ void AppState::updateSelectedPairCrossCorr() {
         ry[static_cast<size_t>(t)] = bundle.returns_T_x_N(t, pr.idx_b);
     }
     portfolio.xcorr = quant::computeCrossCorrelation(pr.asset_a, rx, pr.asset_b, ry, portfolio.xcorr_max_lag);
+}
+
+void AppState::syncCorporateFromWorkbook() {
+    bool mapped = false;
+    double ppy = 4.0;
+    auto rows = quant::extractFinancialStatements(workbook, &mapped, &ppy);
+    corporate.using_fallback_sample = !mapped;
+
+    if (!mapped) {
+        // Seed gracefully from built-in Corporate Financials so the tab is immediately useful
+        // even while Market Basket is loaded in the Data Inspector
+        const data::Workbook corp_wb = data::createSampleDataset(data::SampleDatasetId::CorporateFinancials);
+        rows = quant::extractFinancialStatements(corp_wb, &mapped, &ppy);
+    }
+
+    corporate.corp = quant::computeCorporateAnalysis(rows, corporate.dcf_in.current_share_price, ppy, corporate.wacc_in.tax_rate);
+    corporate.corp.mapped_from_workbook = !corporate.using_fallback_sample;
+    corporate.synced_pipeline_gen = pipeline_generation;
+
+    // Seed DCF & WACC inputs from extracted statements
+    if (corporate.corp.ok && corporate.corp.ttm_revenue > 0.0) {
+        corporate.dcf_in.base_revenue = corporate.corp.ttm_revenue;
+        corporate.dcf_in.base_ebit_margin = std::clamp(corporate.corp.ttm_ebit / corporate.corp.ttm_revenue, 0.05, 0.65);
+        corporate.dcf_in.target_ebit_margin = std::clamp(corporate.dcf_in.base_ebit_margin + 0.025, 0.05, 0.70);
+        corporate.dcf_in.cash = corporate.corp.latest_cash;
+        corporate.dcf_in.total_debt = corporate.corp.latest_debt;
+        corporate.dcf_in.diluted_shares = corporate.corp.latest_shares;
+        corporate.wacc_in.total_debt = corporate.corp.latest_debt;
+        corporate.wacc_in.equity_market_value = corporate.dcf_in.current_share_price * corporate.corp.latest_shares;
+
+        if (std::isfinite(corporate.corp.rev_cagr)) {
+            corporate.dcf_in.stage1_growth = std::clamp(corporate.corp.rev_cagr, 0.02, 0.35);
+            corporate.dcf_in.stage2_growth = std::clamp(corporate.dcf_in.stage1_growth * 0.5, 0.02, 0.15);
+        }
+
+        // Seed Budget vs Actuals Waterfall from latest quarter vs prior year trend
+        if (!corporate.corp.periods.empty()) {
+            const auto& last = corporate.corp.periods.back();
+            corporate.waterfall_in.actual_revenue = last.revenue;
+            corporate.waterfall_in.budget_revenue = last.revenue * 0.94;
+            corporate.waterfall_in.actual_cogs = last.cogs;
+            corporate.waterfall_in.budget_cogs = last.cogs * 0.97;
+            corporate.waterfall_in.actual_sm = last.opex * 0.45;
+            corporate.waterfall_in.budget_sm = last.opex * 0.43;
+            corporate.waterfall_in.actual_rd = last.opex * 0.33;
+            corporate.waterfall_in.budget_rd = last.opex * 0.35;
+            corporate.waterfall_in.actual_ga = last.opex * 0.22;
+            corporate.waterfall_in.budget_ga = last.opex * 0.23;
+        }
+    }
+
+    // Seed SaaS unit economics if active workbook is SaaS dataset
+    bool saas_found = false;
+    auto saas_in = quant::extractSaasInputsFromWorkbook(workbook, &saas_found);
+    if (saas_found) {
+        corporate.saas_in = saas_in;
+    }
+
+    recomputeCorporateAndDcf();
+    runMonteCarloDcfAsync();
+}
+
+void AppState::recomputeCorporateAndDcf() {
+    corporate.wacc_in.equity_market_value = std::max(1.0, corporate.dcf_in.current_share_price * corporate.dcf_in.diluted_shares);
+    corporate.wacc_in.total_debt = corporate.dcf_in.total_debt;
+    corporate.dcf_in.tax_rate = corporate.wacc_in.tax_rate;
+
+    if (!corporate.corp.periods.empty()) {
+        const bool was_mapped = corporate.corp.mapped_from_workbook;
+        corporate.corp = quant::computeCorporateAnalysis(
+            corporate.corp.periods,
+            corporate.dcf_in.current_share_price,
+            corporate.corp.periods_per_year,
+            corporate.wacc_in.tax_rate);
+        corporate.corp.mapped_from_workbook = was_mapped;
+    }
+
+    const auto wacc = quant::computeWacc(corporate.wacc_in);
+    corporate.dcf_val = quant::runDcfValuation(corporate.dcf_in, wacc);
+    corporate.sensitivity = quant::computeDcfSensitivityGrid(corporate.dcf_in, wacc, 7, 0.005, 0.005);
+    corporate.waterfall_rep = quant::computeBudgetWaterfall(corporate.waterfall_in);
+    corporate.breakeven_rep = quant::computeBreakEvenAnalysis(corporate.breakeven_in);
+    corporate.saas_rep = quant::computeSaasUnitEconomics(corporate.saas_in);
+}
+
+void AppState::runMonteCarloDcfAsync() {
+    const auto dcf_copy = corporate.dcf_in;
+    const auto wacc = quant::computeWacc(corporate.wacc_in);
+    const auto mc_cfg = corporate.mc_dcf_cfg;
+    const uint64_t gen = ++mc_dcf_job_gen;
+    auto out = std::make_shared<quant::MonteCarloDcfResult>();
+
+    worker.submit(
+        "Running 10,000-Draw Monte Carlo DCF...",
+        [dcf_copy, wacc, mc_cfg, out](quant::JobHandle& job) {
+            job.setProgress(0.25f);
+            *out = quant::runMonteCarloDcf(dcf_copy, wacc, mc_cfg);
+            job.setProgress(0.98f);
+        },
+        [this, gen, out](const quant::JobHandle& job) {
+            if (gen != mc_dcf_job_gen || !job.error.empty()) return;
+            corporate.mc_dcf_res = std::move(*out);
+        });
 }
 
 void AppState::exportCsvAsync(const std::string& filepath) {

@@ -1,5 +1,6 @@
 #include "ui/WorkbenchShell.h"
 
+#include "ui/CorporateDcfWorkspace.h"
 #include "ui/DataEtlWorkspace.h"
 #include "ui/DataInspector.h"
 #include "ui/ForecastLabWorkspace.h"
@@ -193,6 +194,11 @@ void drawWorkbenchShell(AppState& state, float viewport_width, float viewport_he
         drawPortfolioStatArbCenterWorkspace(state, center_x, body_y, center_w, body_h);
         if (state.right_panel_open) {
             drawPortfolioStatArbRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+        }
+    } else if (state.active_tab == WorkspaceTab::CorporateDcf) {
+        drawCorporateDcfCenterWorkspace(state, center_x, body_y, center_w, body_h);
+        if (state.right_panel_open) {
+            drawCorporateDcfRightPanel(state, center_x + center_w, body_y, right_w, body_h);
         }
     } else {
         drawPhaseRoadmapTab(state, center_x, body_y, center_w + right_w, body_h);
