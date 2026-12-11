@@ -155,6 +155,8 @@ add_library(fiskal_core STATIC
     src/quant/CorporateFinance.cpp
     src/quant/ValuationDcf.cpp
     src/quant/FpaAnalytics.cpp
+    src/quant/DerivativesAndRates.cpp
+    src/quant/SignalsAndBacktest.cpp
 )
 target_include_directories(fiskal_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -185,6 +187,8 @@ add_executable(fiskals_analysis_tool
     src/ui/RiskFactorsWorkspace.cpp
     src/ui/PortfolioStatArbWorkspace.cpp
     src/ui/CorporateDcfWorkspace.cpp
+    src/ui/DerivativesRatesWorkspace.cpp
+    src/ui/SignalsBacktestWorkspace.cpp
     src/ui/WorkbenchShell.cpp
 )
 target_include_directories(fiskals_analysis_tool PRIVATE
@@ -228,4 +232,10 @@ if(FISKAL_BUILD_TESTS)
     )
     target_link_libraries(fiskal_phase4_tests PRIVATE fiskal_core)
     add_test(NAME fiskal_phase4_tests COMMAND fiskal_phase4_tests)
+
+    add_executable(fiskal_phase5_tests
+        tests/test_phase5.cpp
+    )
+    target_link_libraries(fiskal_phase5_tests PRIVATE fiskal_core)
+    add_test(NAME fiskal_phase5_tests COMMAND fiskal_phase5_tests)
 endif()

@@ -4,6 +4,7 @@
 #include "data/SampleDatasets.h"
 #include "data/Transforms.h"
 #include "quant/CorporateFinance.h"
+#include "quant/DerivativesAndRates.h"
 #include "quant/DescriptiveStats.h"
 #include "quant/Econometrics.h"
 #include "quant/FactorAnalysis.h"
@@ -12,6 +13,7 @@
 #include "quant/MlForecasters.h"
 #include "quant/PortfolioOpt.h"
 #include "quant/RiskAnalytics.h"
+#include "quant/SignalsAndBacktest.h"
 #include "quant/StatArb.h"
 #include "quant/ValidationAndSim.h"
 #include "quant/ValuationDcf.h"
@@ -146,6 +148,59 @@ struct CorporateDcfState {
     quant::SaasUnitEconomicsReport saas_rep;
 };
 
+struct DerivativesRatesState {
+    int active_subtab = 0; // 0=Options & Greeks, 1=IV Solver & Smile, 2=Bond Analytics, 3=Nelson-Siegel Curve
+    uint64_t synced_pipeline_gen = 0;
+
+    quant::OptionInputs opt_in;
+    int binomial_steps = 150;
+    double market_option_price = 6.50;
+    double smile_skew = -0.18;
+    double smile_convexity = 0.35;
+
+    quant::BlackScholesResult bsm;
+    quant::BinomialTreeResult binomial;
+    quant::ImpliedVolResult iv_solved;
+    std::vector<quant::VolSmilePoint> smile;
+
+    quant::BondInputs bond_in;
+    double bond_market_price = 960.0;
+    double solved_bond_ytm = 0.05;
+    quant::BondAnalyticsResult bond_res;
+
+    std::vector<double> curve_tenors = {0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0};
+    std::vector<double> curve_yields = {0.043, 0.042, 0.041, 0.0395, 0.041, 0.0435, 0.0465};
+    bool curve_from_workbook = false;
+    quant::NelsonSiegelResult ns_res;
+};
+
+struct SignalsBacktestState {
+    int active_subtab = 0; // 0=Backtest & Trade Log, 1=HMM Regimes & Change-Points, 2=Decomp & FFT, 3=Indicators & Anomalies
+    uint64_t fitted_pipeline_gen = 0;
+
+    int decomp_mode = 0; // 0=STL, 1=Hodrick-Prescott
+    double hp_lambda = 1600.0;
+    int stl_period = 12;
+    int hmm_states = 3;
+    double pelt_penalty = 1.5;
+    double mad_threshold = 3.5;
+
+    quant::BacktestConfig bt_cfg;
+
+    std::string series_name;
+    std::vector<double> x_axis;
+    std::vector<double> prices;
+    bool has_date_x = false;
+
+    quant::DecompositionResult decomp;
+    quant::SpectralPeriodogramResult spectrum;
+    quant::HmmRegimeResult hmm;
+    quant::ChangePointResult changepoints;
+    quant::AnomalyResult anomalies;
+    quant::TechnicalIndicatorsResult indicators;
+    quant::BacktestResult backtest;
+};
+
 struct AppState {
     // Core data
     data::Workbook workbook;
@@ -168,6 +223,11 @@ struct AppState {
     // Phase 4: Corporate Finance, DCF & FP&A state
     CorporateDcfState corporate;
     uint64_t mc_dcf_job_gen = 0;
+
+    // Phase 5: Derivatives & Rates + Signals & Backtest state
+    DerivativesRatesState derivatives;
+    SignalsBacktestState signals;
+    uint64_t signals_job_gen = 0;
 
     // Background worker
     quant::WorkerPool worker;
@@ -224,6 +284,11 @@ struct AppState {
     void syncCorporateFromWorkbook();
     void recomputeCorporateAndDcf();
     void runMonteCarloDcfAsync();
+
+    // Phase 5 runners
+    void syncDerivativesFromWorkbook();
+    void recomputeDerivativesAndRates();
+    void runSignalsAndBacktestAsync();
 
     void exportCsvAsync(const std::string& filepath);
     void exportXlsxAsync(const std::string& filepath);

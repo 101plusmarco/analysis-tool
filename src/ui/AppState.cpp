@@ -223,6 +223,10 @@ void AppState::rebuildWorkingTableAsync() {
                 runPortfolioAndStatArbAsync();
             } else if (active_tab == WorkspaceTab::CorporateDcf) {
                 syncCorporateFromWorkbook();
+            } else if (active_tab == WorkspaceTab::DerivativesRates) {
+                syncDerivativesFromWorkbook();
+            } else if (active_tab == WorkspaceTab::SignalsBacktest) {
+                runSignalsAndBacktestAsync();
             }
         });
 }
@@ -1069,6 +1073,156 @@ void AppState::runMonteCarloDcfAsync() {
         [this, gen, out](const quant::JobHandle& job) {
             if (gen != mc_dcf_job_gen || !job.error.empty()) return;
             corporate.mc_dcf_res = std::move(*out);
+        });
+}
+
+void AppState::syncDerivativesFromWorkbook() {
+    derivatives.synced_pipeline_gen = pipeline_generation;
+
+    // Seed option spot price & volatility from active target if positive level series
+    const int y_idx = activeSeriesColumnIndex();
+    if (y_idx >= 0 && !working_table.empty()) {
+        const auto& col = working_table.columns[static_cast<size_t>(y_idx)].numeric_values;
+        for (size_t i = col.size(); i-- > 0;) {
+            if (std::isfinite(col[i]) && col[i] > 1.0 && col[i] < 200000.0) {
+                derivatives.opt_in.spot = col[i];
+                derivatives.opt_in.strike = std::round(col[i]);
+                break;
+            }
+        }
+    }
+
+    // Seed yield curve from workbook if sovereign yield columns exist
+    std::vector<double> tenors, yields;
+    if (quant::extractYieldCurveFromWorkbook(workbook, tenors, yields)) {
+        derivatives.curve_tenors = std::move(tenors);
+        derivatives.curve_yields = std::move(yields);
+        derivatives.curve_from_workbook = true;
+    } else {
+        derivatives.curve_from_workbook = false;
+    }
+
+    recomputeDerivativesAndRates();
+    derivatives.market_option_price = derivatives.bsm.ok ? derivatives.bsm.price : 6.50;
+    derivatives.bond_market_price = derivatives.bond_res.ok ? derivatives.bond_res.price : 960.0;
+    derivatives.iv_solved = quant::solveImpliedVolatility(derivatives.opt_in, derivatives.market_option_price);
+}
+
+void AppState::recomputeDerivativesAndRates() {
+    derivatives.bsm = quant::priceBlackScholes(derivatives.opt_in);
+    derivatives.binomial = quant::priceBinomialTree(derivatives.opt_in, derivatives.binomial_steps);
+    derivatives.iv_solved = quant::solveImpliedVolatility(derivatives.opt_in, derivatives.market_option_price);
+    derivatives.smile = quant::buildVolatilitySmile(derivatives.opt_in, derivatives.smile_skew, derivatives.smile_convexity);
+    derivatives.bond_res = quant::priceFixedRateBond(derivatives.bond_in);
+    bool ytm_ok = false;
+    derivatives.solved_bond_ytm = quant::solveBondYtm(derivatives.bond_in, derivatives.bond_market_price, &ytm_ok);
+    derivatives.ns_res = quant::fitNelsonSiegelCurve(derivatives.curve_tenors, derivatives.curve_yields);
+}
+
+void AppState::runSignalsAndBacktestAsync() {
+    const int y_idx = activeSeriesColumnIndex();
+    if (y_idx < 0 || working_table.empty()) return;
+
+    const auto& y_col = working_table.columns[static_cast<size_t>(y_idx)];
+    const int d_idx = working_table.findDateColumnIndex();
+    const bool has_date = (d_idx >= 0);
+
+    std::vector<double> xs, px;
+    std::vector<std::string> dates;
+    const size_t nrows = working_table.rowCount();
+    xs.reserve(nrows);
+    px.reserve(nrows);
+    dates.reserve(nrows);
+    for (size_t r = 0; r < nrows; ++r) {
+        const double yv = y_col.numeric_values[r];
+        const double xv = has_date ? working_table.columns[static_cast<size_t>(d_idx)].numeric_values[r]
+                                   : static_cast<double>(r);
+        if (std::isfinite(xv) && std::isfinite(yv)) {
+            xs.push_back(xv);
+            px.push_back(yv);
+            dates.push_back(has_date ? data::formatUtcDate(xv) : ("Bar " + std::to_string(r + 1)));
+        }
+    }
+    if (px.size() < 20) {
+        setToast("Need at least 20 valid observations for Signals, HMM Regimes & Backtesting.", true);
+        return;
+    }
+
+    const int decomp_mode = signals.decomp_mode;
+    const double hp_lam = signals.hp_lambda;
+    const int stl_p = signals.stl_period;
+    const int hmm_k = signals.hmm_states;
+    const double pelt_pen = signals.pelt_penalty;
+    const double mad_th = signals.mad_threshold;
+    quant::BacktestConfig bt_cfg = signals.bt_cfg;
+    bt_cfg.periods_per_year = inferPeriodsPerYear(health_report.inferred_frequency);
+
+    // Optional pairs Z-score override if Stat-Arb scanner already found a top pair matching length
+    std::vector<double> pair_z;
+    if (bt_cfg.strategy == quant::BacktestStrategyKind::PairsZScore &&
+        portfolio.stat_arb.ok && !portfolio.stat_arb.pairs.empty()) {
+        const int pidx = std::clamp(portfolio.selected_pair_idx, 0, static_cast<int>(portfolio.stat_arb.pairs.size()) - 1);
+        const auto& pr = portfolio.stat_arb.pairs[static_cast<size_t>(pidx)];
+        if (pr.zscore_series.size() == px.size()) pair_z = pr.zscore_series;
+    }
+
+    const std::string sname = y_col.name;
+    const uint64_t job_gen = ++signals_job_gen;
+    const uint64_t pipe_gen = pipeline_generation;
+
+    struct SigOut {
+        std::vector<double> xs, px;
+        quant::DecompositionResult decomp;
+        quant::SpectralPeriodogramResult spec;
+        quant::HmmRegimeResult hmm;
+        quant::ChangePointResult cps;
+        quant::AnomalyResult anom;
+        quant::TechnicalIndicatorsResult ind;
+        quant::BacktestResult bt;
+    };
+    auto out = std::make_shared<SigOut>();
+    out->xs = std::move(xs);
+    out->px = std::move(px);
+
+    worker.submit(
+        "Running HMM Regimes, PELT Change-Points, FFT & Backtester...",
+        [out, dates, decomp_mode, hp_lam, stl_p, hmm_k, pelt_pen, mad_th, bt_cfg, pair_z](quant::JobHandle& job) {
+            job.setProgress(0.12f);
+            out->decomp = (decomp_mode == 0)
+                              ? quant::runStlDecomposition(out->px, stl_p)
+                              : quant::runHodrickPrescottFilter(out->px, hp_lam);
+            job.setProgress(0.28f);
+            out->spec = quant::computeSpectralPeriodogram(out->px);
+
+            job.setProgress(0.42f);
+            const auto rets = quant::toSimpleReturns(out->px);
+            out->hmm = quant::fitGaussianHmm(rets, hmm_k, 60);
+
+            job.setProgress(0.65f);
+            out->cps = quant::detectChangePointsPelt(rets.size() >= 20 ? rets : out->px, pelt_pen, 10);
+            out->anom = quant::detectAnomaliesMadCusum(out->decomp.ok ? out->decomp.remainder : out->px, mad_th);
+
+            job.setProgress(0.82f);
+            out->ind = quant::computeTechnicalIndicators(
+                out->px, bt_cfg.ema_fast_period, bt_cfg.ema_slow_period,
+                bt_cfg.rsi_period, bt_cfg.bb_period, bt_cfg.bb_mult);
+            out->bt = quant::runStrategyBacktest(out->px, dates, bt_cfg, pair_z);
+            job.setProgress(0.99f);
+        },
+        [this, job_gen, pipe_gen, sname, has_date, out](const quant::JobHandle& job) {
+            if (job_gen != signals_job_gen || !job.error.empty()) return;
+            signals.fitted_pipeline_gen = pipe_gen;
+            signals.series_name = sname;
+            signals.has_date_x = has_date;
+            signals.x_axis = std::move(out->xs);
+            signals.prices = std::move(out->px);
+            signals.decomp = std::move(out->decomp);
+            signals.spectrum = std::move(out->spec);
+            signals.hmm = std::move(out->hmm);
+            signals.changepoints = std::move(out->cps);
+            signals.anomalies = std::move(out->anom);
+            signals.indicators = std::move(out->ind);
+            signals.backtest = std::move(out->bt);
         });
 }
 
