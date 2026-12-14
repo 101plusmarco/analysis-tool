@@ -107,10 +107,12 @@ struct SarimaCandidateFit {
 SarimaCandidateFit fitSingleSarimaOrder(const std::vector<double>& u_series,
                                         int horizon,
                                         int p, int d, int q,
-                                        int P, int D, int Q, int m) {
+                                        int P, int D, int Q, int m,
+                                        size_t common_burn_lag = 0) {
     SarimaCandidateFit out;
     const size_t n = u_series.size();
-    if (n < 12) return out;
+    if (n < 12 || horizon < 1 || p < 0 || d < 0 || q < 0 || P < 0 || D < 0 || Q < 0 || m < 1) return out;
+    if (static_cast<size_t>(D) * static_cast<size_t>(m) + static_cast<size_t>(d) >= n) return out;
 
     // Apply differencing: first seasonal D times (lag m), then non-seasonal d times (lag 1)
     std::vector<std::vector<double>> diff_history;
@@ -125,14 +127,21 @@ SarimaCandidateFit fitSingleSarimaOrder(const std::vector<double>& u_series,
     }
 
     const size_t nw = w.size();
-    const int max_ar_lag = p + P * m;
-    const int max_ma_lag = q + Q * m;
-    const int max_lag = std::max(max_ar_lag, max_ma_lag);
-    if (nw <= static_cast<size_t>(max_lag + 6)) return out;
+    const size_t max_ar_lag = static_cast<size_t>(p) + static_cast<size_t>(P) * static_cast<size_t>(m);
+    const size_t max_ma_lag = static_cast<size_t>(q) + static_cast<size_t>(Q) * static_cast<size_t>(m);
+    const size_t max_lag = std::max({max_ar_lag, max_ma_lag, common_burn_lag});
+    if (nw <= max_lag + 6) return out;
 
     double w_mean = 0.0;
     for (double v : w) w_mean += v;
     w_mean /= static_cast<double>(nw);
+    double w_var = 0.0;
+    for (double v : w) {
+        const double dv = v - w_mean;
+        w_var += dv * dv;
+    }
+    const double w_scale = std::max({std::sqrt(w_var / static_cast<double>(nw)), std::abs(w_mean), 1.0});
+    const double resid_cap = 1e6 * w_scale;
     const bool include_const = (d + D == 0);
 
     // Parameter vector layout: [const (if include_const), phi_1..p, Phi_1..P, theta_1..q, Theta_1..Q]
@@ -201,7 +210,7 @@ SarimaCandidateFit fitSingleSarimaOrder(const std::vector<double>& u_series,
 
         std::vector<double> eps(nw, 0.0);
         double sse = 0.0;
-        for (size_t t = static_cast<size_t>(max_lag); t < nw; ++t) {
+        for (size_t t = max_lag; t < nw; ++t) {
             double pred = c_val;
             for (size_t i = 0; i < ar_c.size(); ++i) {
                 pred += ar_c[i] * w[t - 1 - i];
@@ -210,7 +219,7 @@ SarimaCandidateFit fitSingleSarimaOrder(const std::vector<double>& u_series,
                 pred += ma_c[j] * eps[t - 1 - j];
             }
             const double e = w[t] - pred;
-            if (!std::isfinite(e) || std::abs(e) > 1e12) return 1e250;
+            if (!std::isfinite(e) || std::abs(e) > resid_cap) return 1e250;
             eps[t] = e;
             sse += e * e;
         }
@@ -267,7 +276,7 @@ SarimaCandidateFit fitSingleSarimaOrder(const std::vector<double>& u_series,
     std::vector<double> ar_c, ma_c, phi_v, th_v;
     if (!unpackPolys(opt.params, c_val, ar_c, ma_c, phi_v, th_v)) return out;
 
-    const size_t eff_n = nw - static_cast<size_t>(max_lag);
+    const size_t eff_n = nw - max_lag;
     const double sigma2 = std::max(sse / static_cast<double>(eff_n), 1e-18);
     const double ll = -0.5 * static_cast<double>(eff_n) * (std::log(2.0 * kPi * sigma2) + 1.0);
     const int k_total = n_params + 1; // +1 for variance
@@ -275,7 +284,7 @@ SarimaCandidateFit fitSingleSarimaOrder(const std::vector<double>& u_series,
     const double bic = std::log(static_cast<double>(eff_n)) * static_cast<double>(k_total) - 2.0 * ll;
     const double aicc = (eff_n > static_cast<size_t>(k_total + 1))
                             ? (aic + (2.0 * k_total * (k_total + 1)) / static_cast<double>(eff_n - k_total - 1))
-                            : aic;
+                            : std::numeric_limits<double>::infinity();
 
     // Forecast differenced series w for h steps
     std::vector<double> w_ext = w;
@@ -567,7 +576,7 @@ EtsFitInternal fitSingleEts(const std::vector<double>& y, int horizon, EtsSpec s
     const double bic = std::log(static_cast<double>(n)) * static_cast<double>(k_params) - 2.0 * ll;
     const double aicc = (n > static_cast<size_t>(k_params + 1))
                             ? (aic + (2.0 * k_params * (k_params + 1)) / static_cast<double>(n - k_params - 1))
-                            : aic;
+                            : std::numeric_limits<double>::infinity();
 
     ForecastResult& res = out.result;
     res.model_name = etsSpecName(spec);
@@ -640,6 +649,7 @@ const char* forecastModelLabel(ForecastModelKind kind) noexcept {
 std::vector<std::vector<double>> extrapolateExogenousFeatures(
     const std::vector<std::vector<double>>& exog_train,
     int horizon) {
+    if (horizon <= 0) return {};
     std::vector<std::vector<double>> future(exog_train.size(), std::vector<double>(static_cast<size_t>(horizon), 0.0));
     for (size_t c = 0; c < exog_train.size(); ++c) {
         const auto& col = exog_train[c];
@@ -674,6 +684,16 @@ ForecastResult fitSarimax(const std::vector<double>& y,
         fail.error = "Need at least 14 observations for SARIMA/SARIMAX.";
         return fail;
     }
+    for (double v : y) {
+        if (!std::isfinite(v)) {
+            fail.error = "SARIMA/SARIMAX input contains non-finite values.";
+            return fail;
+        }
+    }
+    if (cfg.seasonal_period < 1 || (!cfg.auto_order && (cfg.p < 0 || cfg.d < 0 || cfg.q < 0 || cfg.P < 0 || cfg.D < 0 || cfg.Q < 0))) {
+        fail.error = "SARIMA orders must be non-negative and seasonal_period >= 1.";
+        return fail;
+    }
 
     // Handle optional exogenous regressors via regression with SARIMA errors: y = X*beta + u
     std::vector<double> u_series = y;
@@ -704,7 +724,16 @@ ForecastResult fitSarimax(const std::vector<double>& y,
             if (ols.ok) {
                 used_exog = true;
                 exog_beta = ols.beta;
-                const auto fut = (exog_future.size() == k_ex && exog_future[0].size() == static_cast<size_t>(horizon))
+                bool fut_valid = (exog_future.size() == k_ex);
+                if (fut_valid) {
+                    for (const auto& col : exog_future) {
+                        if (col.size() != static_cast<size_t>(horizon)) {
+                            fut_valid = false;
+                            break;
+                        }
+                    }
+                }
+                const auto fut = fut_valid
                                      ? exog_future
                                      : extrapolateExogenousFeatures(exog_train, horizon);
                 for (size_t r = 0; r < n; ++r) {
@@ -722,26 +751,39 @@ ForecastResult fitSarimax(const std::vector<double>& y,
         }
     }
 
-    const int m = (cfg.seasonal_period > 1 && n >= static_cast<size_t>(3 * cfg.seasonal_period))
+    const int m = (cfg.seasonal_period > 1 && static_cast<size_t>(cfg.seasonal_period) <= n / 3)
                       ? cfg.seasonal_period
                       : 1;
 
     SarimaCandidateFit best;
     if (!cfg.auto_order) {
+        if ((cfg.P > 0 || cfg.D > 0 || cfg.Q > 0) && m <= 1) {
+            fail.error = "Insufficient observations for requested seasonal SARIMA orders (need at least 3 * seasonal_period).";
+            return fail;
+        }
         best = fitSingleSarimaOrder(u_series, horizon, cfg.p, cfg.d, cfg.q,
-                                    m > 1 ? cfg.P : 0, m > 1 ? cfg.D : 0, m > 1 ? cfg.Q : 0, m);
+                                    cfg.P, cfg.D, cfg.Q, m);
     } else {
         const int d_auto = chooseDiffOrder(u_series);
-        const int D_auto = (m > 1 && n >= static_cast<size_t>(3 * m + 6)) ? 1 : 0;
+        int D_auto = 0;
+        if (m > 1 && n >= static_cast<size_t>(m) * 3 + 6) {
+            std::vector<double> w_d = u_series;
+            for (int i = 0; i < d_auto; ++i) w_d = differenceSeries(w_d, 1);
+            const auto acf_m = computeAcf(w_d, m);
+            if (acf_m.size() > static_cast<size_t>(m) && acf_m[static_cast<size_t>(m)] > 0.45) {
+                D_auto = 1;
+            }
+        }
 
+        // Hold (d_auto, D_auto) and common burn-in window fixed so AICc is strictly comparable
         struct Order { int p, d, q, P, D, Q; };
         std::vector<Order> grid = {
-            {1, d_auto, 0, 0, 0, 0},
-            {0, d_auto, 1, 0, 0, 0},
-            {1, d_auto, 1, 0, 0, 0},
-            {2, d_auto, 0, 0, 0, 0},
-            {2, d_auto, 1, 0, 0, 0},
-            {0, d_auto, 2, 0, 0, 0}
+            {1, d_auto, 0, 0, D_auto, 0},
+            {0, d_auto, 1, 0, D_auto, 0},
+            {1, d_auto, 1, 0, D_auto, 0},
+            {2, d_auto, 0, 0, D_auto, 0},
+            {2, d_auto, 1, 0, D_auto, 0},
+            {0, d_auto, 2, 0, D_auto, 0}
         };
         if (m > 1) {
             grid.push_back({1, d_auto, 0, 1, D_auto, 0});
@@ -749,8 +791,14 @@ ForecastResult fitSarimax(const std::vector<double>& y,
             grid.push_back({0, d_auto, 1, 1, D_auto, 0});
         }
 
+        size_t common_burn = 2;
         for (const auto& o : grid) {
-            auto cand = fitSingleSarimaOrder(u_series, horizon, o.p, o.d, o.q, o.P, o.D, o.Q, m);
+            common_burn = std::max(common_burn, static_cast<size_t>(o.p) + static_cast<size_t>(o.P) * static_cast<size_t>(m));
+            common_burn = std::max(common_burn, static_cast<size_t>(o.q) + static_cast<size_t>(o.Q) * static_cast<size_t>(m));
+        }
+
+        for (const auto& o : grid) {
+            auto cand = fitSingleSarimaOrder(u_series, horizon, o.p, o.d, o.q, o.P, o.D, o.Q, m, common_burn);
             if (cand.result.converged && cand.aicc < best.aicc) {
                 best = std::move(cand);
             }
@@ -788,12 +836,25 @@ ForecastResult fitAutoEts(const std::vector<double>& y, int horizon, const EtsCo
         fail.error = "Need at least 8 observations for Auto-ETS.";
         return fail;
     }
+    for (double v : y) {
+        if (!std::isfinite(v)) {
+            fail.error = "Auto-ETS input contains non-finite values.";
+            return fail;
+        }
+    }
 
-    std::vector<EtsSpec> specs = {EtsSpec::ANN, EtsSpec::AAN};
-    if (cfg.allow_damped) specs.push_back(EtsSpec::AAdN);
-    if (cfg.seasonal_period > 1 && y.size() >= static_cast<size_t>(2 * cfg.seasonal_period + 2)) {
-        specs.push_back(EtsSpec::AAA);
-        if (cfg.allow_multiplicative) specs.push_back(EtsSpec::MAM);
+    const bool has_season = (cfg.seasonal_period > 1 && y.size() >= 2 &&
+                             static_cast<size_t>(cfg.seasonal_period) <= (y.size() - 2) / 2);
+    std::vector<EtsSpec> specs;
+    if (!cfg.auto_select) {
+        specs.push_back(has_season ? EtsSpec::AAA : (cfg.allow_damped ? EtsSpec::AAdN : EtsSpec::AAN));
+    } else {
+        specs = {EtsSpec::ANN, EtsSpec::AAN};
+        if (cfg.allow_damped) specs.push_back(EtsSpec::AAdN);
+        if (has_season) {
+            specs.push_back(EtsSpec::AAA);
+            if (cfg.allow_multiplicative) specs.push_back(EtsSpec::MAM);
+        }
     }
 
     EtsFitInternal best;
@@ -820,9 +881,15 @@ ForecastResult fitTheta(const std::vector<double>& y, int horizon, int seasonal_
         res.error = "Need at least 8 observations for Theta method.";
         return res;
     }
+    for (double v : y) {
+        if (!std::isfinite(v)) {
+            res.error = "Theta method input contains non-finite values.";
+            return res;
+        }
+    }
 
     // Optional classical additive seasonal decomposition if m > 1
-    const bool use_seasonal = (seasonal_period > 1 && n >= static_cast<size_t>(2 * seasonal_period));
+    const bool use_seasonal = (seasonal_period > 1 && static_cast<size_t>(seasonal_period) <= n / 2);
     const int m = use_seasonal ? seasonal_period : 1;
     std::vector<double> season_idx(static_cast<size_t>(m), 0.0);
     std::vector<double> deseason = y;
@@ -959,10 +1026,33 @@ ForecastResult fitProphetAdditive(const std::vector<double>& y,
     const int K = use_season ? std::clamp(cfg.fourier_order, 1, std::max(1, cfg.seasonal_period / 2)) : 0;
 
     // Normalize exogenous features if present
-    const bool use_exog = !exog_train.empty() && exog_train[0].size() == n;
+    for (double v : y) {
+        if (!std::isfinite(v)) {
+            res.error = "Prophet additive input contains non-finite values.";
+            return res;
+        }
+    }
+    bool use_exog = !exog_train.empty();
+    if (use_exog) {
+        for (const auto& col : exog_train) {
+            if (col.size() != n) {
+                use_exog = false;
+                break;
+            }
+        }
+    }
     const size_t n_exog = use_exog ? exog_train.size() : 0;
+    bool fut_valid = use_exog && (exog_future.size() == n_exog);
+    if (fut_valid) {
+        for (const auto& col : exog_future) {
+            if (col.size() != static_cast<size_t>(horizon)) {
+                fut_valid = false;
+                break;
+            }
+        }
+    }
     const auto exog_fut = use_exog
-                              ? ((exog_future.size() == n_exog && exog_future[0].size() == static_cast<size_t>(horizon))
+                              ? (fut_valid
                                      ? exog_future
                                      : extrapolateExogenousFeatures(exog_train, horizon))
                               : std::vector<std::vector<double>>{};
@@ -1087,10 +1177,19 @@ ForecastResult fitKalmanStateSpace(const std::vector<double>& y, int horizon, co
         res.error = "Need at least 10 observations for Kalman State Space.";
         return res;
     }
+    for (double v : y) {
+        if (!std::isfinite(v)) {
+            res.error = "Kalman State Space input contains non-finite values.";
+            return res;
+        }
+    }
 
     // State vector: [level, slope, (cos_1, sin_1, ..., cos_H, sin_H)]
-    const bool use_season = (cfg.seasonal_period > 2 && n >= static_cast<size_t>(2 * cfg.seasonal_period));
-    const int H_harm = use_season ? std::clamp(cfg.max_harmonics, 1, std::min(3, cfg.seasonal_period / 2)) : 0;
+    // Exclude Nyquist harmonic (w = pi) whose sin(w) = 0 state is unobservable
+    const bool use_season = (cfg.seasonal_period > 2 && static_cast<size_t>(cfg.seasonal_period) <= n / 2);
+    const int max_obs_harm = use_season ? std::min(3, (cfg.seasonal_period - 1) / 2) : 0;
+    const int H_harm = (max_obs_harm > 0) ? std::clamp(cfg.max_harmonics, 1, max_obs_harm) : 0;
+    const bool has_season_states = (H_harm > 0);
     const int state_dim = 2 + 2 * H_harm;
 
     Eigen::MatrixXd F = Eigen::MatrixXd::Zero(state_dim, state_dim);
@@ -1128,11 +1227,15 @@ ForecastResult fitKalmanStateSpace(const std::vector<double>& y, int horizon, co
         double neg_log_lik = 1e250;
     };
 
+    const double log_dy_var = std::log(dy_var);
+    const double lv_lo = log_dy_var - 20.0;
+    const double lv_hi = log_dy_var + 12.0;
+
     auto runKalman = [&](const std::vector<double>& log_vars, FilterTrace* trace) -> double {
-        const double R = std::exp(std::clamp(log_vars[0], -20.0, 20.0));
-        const double q_level = std::exp(std::clamp(log_vars[1], -20.0, 20.0));
-        const double q_slope = std::exp(std::clamp(log_vars[2], -24.0, 15.0));
-        const double q_seas = use_season ? std::exp(std::clamp(log_vars[3], -22.0, 15.0)) : 0.0;
+        const double R = std::exp(std::clamp(log_vars[0], lv_lo, lv_hi));
+        const double q_level = std::exp(std::clamp(log_vars[1], lv_lo, lv_hi));
+        const double q_slope = std::exp(std::clamp(log_vars[2], lv_lo - 4.0, lv_hi - 2.0));
+        const double q_seas = has_season_states ? std::exp(std::clamp(log_vars[3], lv_lo - 2.0, lv_hi - 2.0)) : 0.0;
 
         Eigen::MatrixXd Q = Eigen::MatrixXd::Zero(state_dim, state_dim);
         Q(0, 0) = q_level;
@@ -1194,7 +1297,7 @@ ForecastResult fitKalmanStateSpace(const std::vector<double>& y, int horizon, co
         std::log(dy_var * 0.4),
         std::log(dy_var * 0.02)
     };
-    if (use_season) init_lv.push_back(std::log(dy_var * 0.05));
+    if (has_season_states) init_lv.push_back(std::log(dy_var * 0.05));
 
     auto opt = nelderMeadMinimize(
         [&](const std::vector<double>& lv) { return runKalman(lv, nullptr); },
@@ -1211,8 +1314,13 @@ ForecastResult fitKalmanStateSpace(const std::vector<double>& y, int horizon, co
     std::vector<Eigen::VectorXd> x_smooth = trace.x_filt;
     for (size_t t = n - 1; t-- > 0;) {
         const Eigen::MatrixXd P_pred_next = trace.P_pred[t + 1];
-        const Eigen::MatrixXd C = trace.P_filt[t] * F.transpose() * P_pred_next.ldlt().solve(Eigen::MatrixXd::Identity(state_dim, state_dim));
-        x_smooth[t] = trace.x_filt[t] + C * (x_smooth[t + 1] - trace.x_pred[t + 1]);
+        const Eigen::LDLT<Eigen::MatrixXd> ldlt(P_pred_next);
+        if (ldlt.info() != Eigen::Success) continue;
+        const Eigen::MatrixXd C = trace.P_filt[t] * F.transpose() * ldlt.solve(Eigen::MatrixXd::Identity(state_dim, state_dim));
+        const Eigen::VectorXd cand = trace.x_filt[t] + C * (x_smooth[t + 1] - trace.x_pred[t + 1]);
+        if (cand.allFinite()) {
+            x_smooth[t] = cand;
+        }
     }
 
     res.fitted.resize(n);
@@ -1226,10 +1334,10 @@ ForecastResult fitKalmanStateSpace(const std::vector<double>& y, int horizon, co
         sse += trace.innovations[t] * trace.innovations[t];
     }
 
-    const double R = std::exp(std::clamp(opt.params[0], -20.0, 20.0));
-    const double q_level = std::exp(std::clamp(opt.params[1], -20.0, 20.0));
-    const double q_slope = std::exp(std::clamp(opt.params[2], -24.0, 15.0));
-    const double q_seas = use_season ? std::exp(std::clamp(opt.params[3], -22.0, 15.0)) : 0.0;
+    const double R = std::exp(std::clamp(opt.params[0], lv_lo, lv_hi));
+    const double q_level = std::exp(std::clamp(opt.params[1], lv_lo, lv_hi));
+    const double q_slope = std::exp(std::clamp(opt.params[2], lv_lo - 4.0, lv_hi - 2.0));
+    const double q_seas = has_season_states ? std::exp(std::clamp(opt.params[3], lv_lo - 2.0, lv_hi - 2.0)) : 0.0;
     Eigen::MatrixXd Q = Eigen::MatrixXd::Zero(state_dim, state_dim);
     Q(0, 0) = q_level;
     Q(1, 1) = q_slope;

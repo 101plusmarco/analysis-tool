@@ -70,10 +70,12 @@ void fitLocationScaleForNu(const std::vector<double>& x, double nu, double& mu, 
 
 std::string inferFrequencyLabel(const std::vector<double>& valid_timestamps) {
     if (valid_timestamps.size() < 2) return "Single Point";
+    std::vector<double> sorted_ts = valid_timestamps;
+    std::sort(sorted_ts.begin(), sorted_ts.end());
     std::vector<double> deltas;
-    deltas.reserve(valid_timestamps.size() - 1);
-    for (size_t i = 1; i < valid_timestamps.size(); ++i) {
-        const double d = valid_timestamps[i] - valid_timestamps[i - 1];
+    deltas.reserve(sorted_ts.size() - 1);
+    for (size_t i = 1; i < sorted_ts.size(); ++i) {
+        const double d = sorted_ts[i] - sorted_ts[i - 1];
         if (d > 0.0) deltas.push_back(d / 86400.0);
     }
     if (deltas.empty()) return "Irregular";
@@ -267,10 +269,6 @@ ColumnDescriptiveStats computeColumnStats(const std::string& name, const std::ve
         st.jarque_bera_pvalue = std::exp(-0.5 * std::max(0.0, st.jarque_bera_stat));
         st.reject_normality_5pct = (st.jarque_bera_pvalue < 0.05);
     } else {
-        st.skewness = 0.0;
-        st.excess_kurtosis = 0.0;
-        st.jarque_bera_stat = 0.0;
-        st.jarque_bera_pvalue = 1.0;
         st.reject_normality_5pct = false;
     }
 
@@ -317,13 +315,13 @@ ColumnDescriptiveStats computeColumnStats(const std::string& name, const std::ve
     if (n >= 4 && span > 1e-12) {
         int bins = 24;
         if (st.iqr > 1e-12) {
-            // Freedman-Diaconis rule
+            // Freedman-Diaconis rule (clamp in double before int cast to prevent overflow)
             const double fd_width = 2.0 * st.iqr / std::cbrt(nd);
             if (fd_width > 1e-12) {
-                bins = static_cast<int>(std::ceil(span / fd_width));
+                bins = static_cast<int>(std::clamp(std::ceil(span / fd_width), 12.0, 50.0));
             }
         } else {
-            bins = static_cast<int>(std::ceil(std::log2(nd) + 1.0));
+            bins = static_cast<int>(std::clamp(std::ceil(std::log2(nd) + 1.0), 12.0, 50.0));
         }
         bins = std::clamp(bins, 12, 50);
 
@@ -355,14 +353,18 @@ ColumnDescriptiveStats computeColumnStats(const std::string& name, const std::ve
         const double x_hi = st.max_val + 0.15 * span;
         st.distribution.curve_x.resize(kCurvePts);
         st.distribution.normal_pdf.resize(kCurvePts);
-        st.distribution.student_t_pdf.resize(kCurvePts);
+        if (st.distribution.student_t.converged) {
+            st.distribution.student_t_pdf.resize(kCurvePts);
+        }
 
         for (size_t i = 0; i < kCurvePts; ++i) {
             const double x = x_lo + (x_hi - x_lo) * static_cast<double>(i) / static_cast<double>(kCurvePts - 1);
             st.distribution.curve_x[i] = x;
             st.distribution.normal_pdf[i] = normalPdf(x, st.mean, st.std_dev);
-            st.distribution.student_t_pdf[i] = studentTPdf(
-                x, st.distribution.student_t.mu, st.distribution.student_t.scale, st.distribution.student_t.df);
+            if (st.distribution.student_t.converged) {
+                st.distribution.student_t_pdf[i] = studentTPdf(
+                    x, st.distribution.student_t.mu, st.distribution.student_t.scale, st.distribution.student_t.df);
+            }
         }
     }
 

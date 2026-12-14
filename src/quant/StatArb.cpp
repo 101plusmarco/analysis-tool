@@ -33,17 +33,19 @@ double approxEngleGrangerPValue(double tau) noexcept {
     return 0.50;
 }
 
-std::vector<double> toDiffOrReturns(const std::vector<double>& s) {
-    if (s.size() < 2) return {};
+std::vector<double> toDiffOrReturns(const std::vector<double>& s, size_t limit) {
+    const size_t n = std::min(s.size(), limit);
+    if (n < 2) return {};
     bool all_pos = true;
-    for (double v : s) {
-        if (v <= 0.0) {
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(s[i])) return {};
+        if (s[i] <= 0.0) {
             all_pos = false;
             break;
         }
     }
-    std::vector<double> out(s.size() - 1);
-    for (size_t i = 1; i < s.size(); ++i) {
+    std::vector<double> out(n - 1);
+    for (size_t i = 1; i < n; ++i) {
         out[i - 1] = all_pos ? std::log(s[i] / s[i - 1]) : (s[i] - s[i - 1]);
     }
     return out;
@@ -63,6 +65,9 @@ GrangerTestResult runGrangerCausality(const std::string& x_name,
     const int p = std::clamp(lags, 1, static_cast<int>(std::max<size_t>(1, n / 6)));
     res.lags = p;
     if (n <= static_cast<size_t>(2 * p + 6)) return res;
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(x_series[i]) || !std::isfinite(y_series[i])) return res;
+    }
 
     const size_t rows = n - static_cast<size_t>(p);
     Eigen::VectorXd yt(static_cast<Eigen::Index>(rows));
@@ -111,6 +116,9 @@ CrossCorrelationResult computeCrossCorrelation(const std::string& x_name,
     res.y_name = y_name;
     const size_t n = std::min(x_series.size(), y_series.size());
     if (n < 10) return res;
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(x_series[i]) || !std::isfinite(y_series[i])) return res;
+    }
 
     const int L = std::clamp(max_lag, 1, static_cast<int>(n / 3));
     double mx = 0.0, my = 0.0;
@@ -162,6 +170,9 @@ PairCointegrationResult runEngleGrangerCointegration(const std::string& name_y,
     res.asset_b = name_x;
     const size_t n = std::min(price_y.size(), price_x.size());
     if (n < 20) return res;
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(price_y[i]) || !std::isfinite(price_x[i])) return res;
+    }
 
     // Step 1: Cointegrating OLS regression Y_t = alpha + beta * X_t + u_t
     Eigen::MatrixXd X(static_cast<Eigen::Index>(n), 2);
@@ -171,6 +182,8 @@ PairCointegrationResult runEngleGrangerCointegration(const std::string& name_y,
         X(static_cast<Eigen::Index>(i), 1) = price_x[i];
         Y(static_cast<Eigen::Index>(i)) = price_y[i];
     }
+    const double x_mean = X.col(1).mean();
+    if ((X.col(1).array() - x_mean).square().sum() <= 1e-18) return res;
 
     const OlsResult ols = solveOls(X, Y);
     if (!ols.ok) return res;
@@ -218,8 +231,8 @@ PairCointegrationResult runEngleGrangerCointegration(const std::string& name_y,
     }
 
     // Step 4: Return correlation & bidirectional Granger causality on stationary returns
-    const auto ry = toDiffOrReturns(price_y);
-    const auto rx = toDiffOrReturns(price_x);
+    const auto ry = toDiffOrReturns(price_y, n);
+    const auto rx = toDiffOrReturns(price_x, n);
     if (ry.size() >= 10 && rx.size() == ry.size()) {
         double m1 = 0.0, m2 = 0.0;
         for (size_t i = 0; i < ry.size(); ++i) {

@@ -16,13 +16,6 @@ namespace fiskal::ui {
 
 namespace {
 
-std::string fmtPct(double frac, int prec = 1) {
-    if (!std::isfinite(frac)) return "N/A";
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.*f%%", prec, frac * 100.0);
-    return buf;
-}
-
 void drawBacktestTab(const AppState& state) {
     const auto& sg = state.signals;
     const auto& bt = sg.backtest;
@@ -35,10 +28,10 @@ void drawBacktestTab(const AppState& state) {
     const float eq_h = std::max(dp(190.0f), avail_h * 0.56f);
     const float lw = std::max(1.5f, 1.9f * uiScale());
 
-    if (ImPlot::BeginPlot(("Strategy Equity Curve vs Buy & Hold  |  " + bt.strategy_name).c_str(),
+    if (beginInteractivePlot(("Strategy Equity Curve vs Buy & Hold  |  " + bt.strategy_name).c_str(),
                           ImVec2(-1.0f, eq_h), ImPlotFlags_Crosshairs)) {
         ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "Portfolio Equity ($)",
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (sg.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         ImPlot::PlotLine(bt.strategy_name.c_str(), sg.x_axis.data(), bt.strategy_equity.data(),
@@ -73,23 +66,28 @@ void drawBacktestTab(const AppState& state) {
         ImGui::TableSetupColumn("Net Return");
         ImGui::TableHeadersRow();
 
-        for (size_t i = bt.trades.size(); i-- > 0;) {
-            const auto& tr = bt.trades[i];
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0); ImGui::Text("%zu", i + 1);
-            ImGui::TableSetColumnIndex(1);
-            ImGui::PushStyleColor(ImGuiCol_Text, tr.side > 0 ? ThemePalette::MintTeal : ThemePalette::CoralRose);
-            ImGui::TextUnformatted(tr.side > 0 ? "LONG" : "SHORT");
-            ImGui::PopStyleColor();
-            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(tr.entry_date.c_str());
-            ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(tr.exit_date.c_str());
-            ImGui::TableSetColumnIndex(4); ImGui::Text("%.2f", tr.entry_price);
-            ImGui::TableSetColumnIndex(5); ImGui::Text("%.2f", tr.exit_price);
-            ImGui::TableSetColumnIndex(6); ImGui::Text("%zu", tr.holding_bars);
-            ImGui::TableSetColumnIndex(7);
-            ImGui::PushStyleColor(ImGuiCol_Text, tr.net_return_pct >= 0.0 ? ThemePalette::MintTeal : ThemePalette::CoralRose);
-            ImGui::Text("%+.2f%% ($%+.0f)", tr.net_return_pct, tr.pnl_usd);
-            ImGui::PopStyleColor();
+        ImGuiListClipper clipper;
+        clipper.Begin(static_cast<int>(bt.trades.size()));
+        while (clipper.Step()) {
+            for (int row_i = clipper.DisplayStart; row_i < clipper.DisplayEnd; ++row_i) {
+                const size_t i = bt.trades.size() - 1 - static_cast<size_t>(row_i);
+                const auto& tr = bt.trades[i];
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0); ImGui::Text("%zu", i + 1);
+                ImGui::TableSetColumnIndex(1);
+                ImGui::PushStyleColor(ImGuiCol_Text, tr.side > 0 ? ThemePalette::MintTeal : ThemePalette::CoralRose);
+                ImGui::TextUnformatted(tr.side > 0 ? "LONG" : "SHORT");
+                ImGui::PopStyleColor();
+                ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(tr.entry_date.c_str());
+                ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(tr.exit_date.c_str());
+                ImGui::TableSetColumnIndex(4); ImGui::Text("%.2f", tr.entry_price);
+                ImGui::TableSetColumnIndex(5); ImGui::Text("%.2f", tr.exit_price);
+                ImGui::TableSetColumnIndex(6); ImGui::Text("%zu", tr.holding_bars);
+                ImGui::TableSetColumnIndex(7);
+                ImGui::PushStyleColor(ImGuiCol_Text, tr.net_return_pct >= 0.0 ? ThemePalette::MintTeal : ThemePalette::CoralRose);
+                ImGui::Text("%+.2f%% ($%+.0f)", tr.net_return_pct, tr.pnl_usd);
+                ImGui::PopStyleColor();
+            }
         }
         ImGui::EndTable();
     }
@@ -111,10 +109,10 @@ void drawRegimesChangePointsTab(const AppState& state) {
     const float lw = std::max(1.5f, 1.9f * uiScale());
 
     // 1. Price overlaid with Viterbi Regimes + PELT Structural Change-Points
-    if (ImPlot::BeginPlot("Price Series with HMM Viterbi Regimes & PELT Structural Change-Points",
+    if (beginInteractivePlot("Price Series with HMM Viterbi Regimes & PELT Structural Change-Points",
                           ImVec2(-1.0f, p1_h), ImPlotFlags_Crosshairs)) {
         ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", sg.series_name.c_str(),
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (sg.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         ImPlot::PlotLine(sg.series_name.c_str(), sg.x_axis.data(), sg.prices.data(),
@@ -155,11 +153,11 @@ void drawRegimesChangePointsTab(const AppState& state) {
     }
 
     // 2. Posterior Regime Probabilities gamma_t(k)
-    if (ImPlot::BeginPlot("HMM Smoothed Posterior Regime Probabilities P(State = k | Data)",
-                          ImVec2(-1.0f, p2_h), ImPlotFlags_Crosshairs)) {
+    if (beginInteractivePlot("HMM Smoothed Posterior Regime Probabilities P(State = k | Data)",
+                             ImVec2(-1.0f, p2_h), ImPlotFlags_Crosshairs, false)) {
         ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "Probability",
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_None);
-        ImPlot::SetupAxisLimits(ImAxis_Y1, -0.05, 1.05, ImPlotCond_Always);
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, -0.05, 1.05, ImPlotCond_Once);
         if (sg.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         static const ImVec4 kRegCols[3] = {ThemePalette::MintTeal, ThemePalette::Violet, ThemePalette::CoralRose};
@@ -224,8 +222,8 @@ void drawDecompFftTab(const AppState& state) {
 
     const char* d_title = (sg.decomp_mode == 0) ? "STL Decomposition: Series vs Smooth Trend"
                                                 : "Hodrick-Prescott Filter: Series vs HP Trend";
-    if (ImPlot::BeginPlot(d_title, ImVec2(left_w, top_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "Level", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot(d_title, ImVec2(left_w, top_h), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "Level", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (sg.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         ImPlot::PlotLine("Observed", sg.x_axis.data(), sg.prices.data(), static_cast<int>(sg.x_axis.size()),
@@ -244,8 +242,8 @@ void drawDecompFftTab(const AppState& state) {
         std::snprintf(buf, sizeof(buf), " (Dominant Cycle: %.1f bars)", sp.top_cycles.front().period);
         fft_title += buf;
     }
-    if (ImPlot::BeginPlot(fft_title.c_str(), ImVec2(right_w, top_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Frequency (Cycles / Bar)", "Spectral Power", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot(fft_title.c_str(), ImVec2(right_w, top_h), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxes("Frequency (Cycles / Bar)", "Spectral Power", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (sp.ok && !sp.frequencies.empty()) {
             ImPlot::PlotLine("Power Spectrum", sp.frequencies.data(), sp.power.data(),
                              static_cast<int>(sp.frequencies.size()),
@@ -264,8 +262,8 @@ void drawDecompFftTab(const AppState& state) {
     ImGui::Spacing();
 
     // Bottom: Seasonal + Cyclical Remainder Component
-    if (ImPlot::BeginPlot("Seasonal & Cyclical / Remainder Component", ImVec2(-1.0f, -1.0f), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "Component", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("Seasonal & Cyclical / Remainder Component", ImVec2(-1.0f, -1.0f), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "Component", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (sg.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         if (sg.decomp_mode == 0 && dc.seasonal_period > 1) {
@@ -292,9 +290,9 @@ void drawIndicatorsAnomaliesTab(const AppState& state) {
     const float lw = std::max(1.5f, 1.85f * uiScale());
 
     // 1. Price + EMA Fast/Slow + Bollinger Bands + MAD & CUSUM Anomalies
-    if (ImPlot::BeginPlot("Price, EMA, Bollinger Bands & MAD/CUSUM Anomaly Overlays",
+    if (beginInteractivePlot("Price, EMA, Bollinger Bands & MAD/CUSUM Anomaly Overlays",
                           ImVec2(-1.0f, p1_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "Price", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "Price", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (sg.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         const int N = static_cast<int>(sg.x_axis.size());
@@ -329,9 +327,9 @@ void drawIndicatorsAnomaliesTab(const AppState& state) {
     }
 
     // 2. Wilder RSI (14) with 30/70 thresholds
-    if (ImPlot::BeginPlot("Relative Strength Index (RSI)", ImVec2(-1.0f, p2_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "RSI", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_None);
-        ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, 100.0, ImPlotCond_Always);
+    if (beginInteractivePlot("Relative Strength Index (RSI)", ImVec2(-1.0f, p2_h), ImPlotFlags_Crosshairs, false)) {
+        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "RSI", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0.0, 100.0, ImPlotCond_Once);
         if (sg.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         const double ob = sg.bt_cfg.rsi_overbought, os = sg.bt_cfg.rsi_oversold;
@@ -343,11 +341,17 @@ void drawIndicatorsAnomaliesTab(const AppState& state) {
     }
 
     // 3. MACD (12, 26, 9)
-    if (ImPlot::BeginPlot("MACD (Line, Signal & Histogram)", ImVec2(-1.0f, -1.0f), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "MACD", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("MACD (Line, Signal & Histogram)", ImVec2(-1.0f, -1.0f), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxes(sg.has_date_x ? "Date" : "Bar", "MACD", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (sg.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         const int N = static_cast<int>(ind.macd_line.size());
+        if (ind.macd_hist.size() == sg.x_axis.size() && N > 1) {
+            const double bar_w = std::max(1e-6, (sg.x_axis.back() - sg.x_axis.front()) / static_cast<double>(N) * 0.65);
+            ImPlot::PlotBars("Histogram", sg.x_axis.data(), ind.macd_hist.data(), N, bar_w,
+                             ImPlotSpec(ImPlotProp_FillColor, ThemePalette::Violet, ImPlotProp_FillAlpha, 0.35f,
+                                        ImPlotProp_LineColor, ThemePalette::Violet));
+        }
         ImPlot::PlotLine("MACD Line", sg.x_axis.data(), ind.macd_line.data(), N,
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Cobalt, ImPlotProp_LineWeight, lw));
         ImPlot::PlotLine("Signal (9)", sg.x_axis.data(), ind.macd_signal.data(), N,
@@ -359,7 +363,8 @@ void drawIndicatorsAnomaliesTab(const AppState& state) {
 } // namespace
 
 void drawSignalsBacktestCenterWorkspace(AppState& state, float x, float y, float width, float height) {
-    if (state.signals.fitted_pipeline_gen != state.pipeline_generation &&
+    if ((state.signals.attempted_pipeline_gen != state.pipeline_generation ||
+         state.signals.attempted_series_name != state.selected_series_name) &&
         !state.working_table.empty() && !state.worker.status().busy) {
         state.runSignalsAndBacktestAsync();
     }
@@ -396,7 +401,8 @@ void drawSignalsBacktestCenterWorkspace(AppState& state, float x, float y, float
             std::snprintf(b2, sizeof(b2), "-"); std::snprintf(s2, sizeof(s2), "Benchmark");
             std::snprintf(b3, sizeof(b3), "-"); std::snprintf(s3, sizeof(s3), "Drawdown / Win");
         }
-        if (sg.hmm.converged && sg.hmm.current_regime < static_cast<int>(sg.hmm.state_labels.size())) {
+        if (sg.hmm.converged && sg.hmm.current_regime >= 0 &&
+            sg.hmm.current_regime < static_cast<int>(sg.hmm.state_labels.size())) {
             std::snprintf(b4, sizeof(b4), "%s", sg.hmm.state_labels[static_cast<size_t>(sg.hmm.current_regime)].c_str());
             std::snprintf(s4, sizeof(s4), "%d-State HMM (Viterbi)", sg.hmm.num_states);
         } else {

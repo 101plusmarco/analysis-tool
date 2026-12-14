@@ -18,15 +18,32 @@ namespace fiskal::data {
 
 namespace {
 
-std::string extractGid(std::string_view url) {
-    size_t pos = url.find("gid=");
-    if (pos == std::string_view::npos) return "0";
-    pos += 4;
-    std::string gid;
-    while (pos < url.size() && std::isdigit(static_cast<unsigned char>(url[pos]))) {
-        gid.push_back(url[pos++]);
+bool hasControlChars(std::string_view s) noexcept {
+    for (unsigned char ch : s) {
+        if (ch < 0x20u || ch == 0x7Fu) return true;
     }
-    return gid.empty() ? "0" : gid;
+    return false;
+}
+
+std::string extractGid(std::string_view url) {
+    size_t search_from = 0;
+    while (search_from < url.size()) {
+        const size_t pos = url.find("gid=", search_from);
+        if (pos == std::string_view::npos) return "0";
+        const bool delimited = (pos == 0) || url[pos - 1] == '?' || url[pos - 1] == '&' || url[pos - 1] == '#';
+        if (!delimited) {
+            search_from = pos + 4;
+            continue;
+        }
+        size_t p = pos + 4;
+        std::string gid;
+        while (p < url.size() && std::isdigit(static_cast<unsigned char>(url[p]))) {
+            gid.push_back(url[p++]);
+        }
+        if (!gid.empty()) return gid;
+        search_from = p;
+    }
+    return "0";
 }
 
 bool looksLikeHtmlLoginPage(std::string_view body) {
@@ -108,7 +125,7 @@ HttpResponse httpGetWinHttp(const std::string& url, int timeout_ms) {
         return resp;
     }
 
-    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
     WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
 
     if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
@@ -137,19 +154,43 @@ HttpResponse httpGetWinHttp(const std::string& url, int timeout_ms) {
                         &status, &status_size, WINHTTP_NO_HEADER_INDEX);
     resp.status_code = static_cast<int>(status);
 
+    static constexpr size_t kMaxBytes = 64 * 1024 * 1024;
     DWORD avail = 0;
-    while (WinHttpQueryDataAvailable(request, &avail) && avail > 0) {
-        std::string chunk(avail, '\0');
-        DWORD read_bytes = 0;
-        if (!WinHttpReadData(request, chunk.data(), avail, &read_bytes)) {
+    while (true) {
+        if (!WinHttpQueryDataAvailable(request, &avail)) {
+            resp.error = "HTTPS download interrupted (WinHTTP error " + std::to_string(GetLastError()) + ").";
             break;
         }
-        chunk.resize(read_bytes);
-        resp.body.append(chunk);
-        if (resp.body.size() > 64 * 1024 * 1024) {
-            resp.error = "Remote file exceeded 64 MB safety limit.";
-            break;
+        if (avail == 0) break;
+
+        while (avail > 0) {
+            const size_t remaining = (resp.body.size() < kMaxBytes) ? (kMaxBytes - resp.body.size()) : 0;
+            if (remaining == 0) {
+                resp.error = "Remote file exceeded 64 MB safety limit.";
+                avail = 0;
+                break;
+            }
+            const DWORD to_read = static_cast<DWORD>(std::min<size_t>({static_cast<size_t>(avail), 65536u, remaining + 1}));
+            std::string chunk(to_read, '\0');
+            DWORD read_bytes = 0;
+            if (!WinHttpReadData(request, chunk.data(), to_read, &read_bytes)) {
+                resp.error = "HTTPS read failed (WinHTTP error " + std::to_string(GetLastError()) + ").";
+                avail = 0;
+                break;
+            }
+            if (read_bytes == 0) {
+                avail = 0;
+                break;
+            }
+            if (resp.body.size() + read_bytes > kMaxBytes) {
+                resp.error = "Remote file exceeded 64 MB safety limit.";
+                avail = 0;
+                break;
+            }
+            resp.body.append(chunk.data(), read_bytes);
+            avail = (read_bytes < avail) ? (avail - read_bytes) : 0;
         }
+        if (!resp.error.empty()) break;
     }
 
     WinHttpCloseHandle(request);
@@ -175,6 +216,12 @@ HttpResponse httpGetCurl(const std::string& url, int timeout_ms) {
     }
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+#ifdef CURLOPT_REDIR_PROTOCOLS_STR
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#elif defined(CURLOPT_REDIR_PROTOCOLS)
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(timeout_ms));
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "FiskalsAnalysisTool/1.0");
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteCallback);
@@ -197,12 +244,15 @@ HttpResponse httpGetCurl(const std::string& url, int timeout_ms) {
 
 std::string rewriteGoogleSheetsUrl(std::string_view input_url) {
     std::string url = trimWhitespace(input_url);
-    if (url.empty()) return url;
+    if (url.empty() || hasControlChars(url)) return url;
 
     const std::string lower = toLowerAscii(url);
+    size_t host_start = 0;
+    if (lower.rfind("https://", 0) == 0) host_start = 8;
+    else if (lower.rfind("http://", 0) == 0) host_start = 7;
+
     const std::string marker = "docs.google.com/spreadsheets/d/";
-    const size_t marker_pos = lower.find(marker);
-    if (marker_pos == std::string::npos) {
+    if (lower.compare(host_start, marker.size(), marker) != 0) {
         return url;
     }
 
@@ -211,7 +261,7 @@ std::string rewriteGoogleSheetsUrl(std::string_view input_url) {
         return url;
     }
 
-    const size_t id_start = marker_pos + marker.size();
+    const size_t id_start = host_start + marker.size();
     // Skip "/d/e/" published IDs if not already output=csv
     if (url.substr(id_start, 2) == "e/") {
         return url;
@@ -225,6 +275,11 @@ std::string rewriteGoogleSheetsUrl(std::string_view input_url) {
     if (sheet_id.empty()) {
         return url;
     }
+    for (unsigned char ch : sheet_id) {
+        if (!std::isalnum(ch) && ch != '_' && ch != '-') {
+            return url;
+        }
+    }
 
     const std::string gid = extractGid(url);
     return "https://docs.google.com/spreadsheets/d/" + sheet_id + "/export?format=csv&gid=" + gid;
@@ -235,6 +290,10 @@ LoadResult fetchGoogleSheetOrUrl(std::string_view input_url, int timeout_ms) {
     const std::string trimmed = trimWhitespace(input_url);
     if (trimmed.empty()) {
         result.error = "Please enter a Google Sheets or CSV URL.";
+        return result;
+    }
+    if (hasControlChars(trimmed)) {
+        result.error = "URL contains invalid control characters.";
         return result;
     }
 
@@ -280,8 +339,21 @@ LoadResult fetchGoogleSheetOrUrl(std::string_view input_url, int timeout_ms) {
                                          ? "Google Sheet"
                                          : "Remote URL";
 
-    if (lower_url.find(".json") != std::string::npos ||
-        (!resp.body.empty() && (resp.body.front() == '[' || resp.body.front() == '{'))) {
+    size_t first_non_ws = 0;
+    if (resp.body.size() >= 3 &&
+        static_cast<unsigned char>(resp.body[0]) == 0xEF &&
+        static_cast<unsigned char>(resp.body[1]) == 0xBB &&
+        static_cast<unsigned char>(resp.body[2]) == 0xBF) {
+        first_non_ws = 3;
+    }
+    while (first_non_ws < resp.body.size() &&
+           std::isspace(static_cast<unsigned char>(resp.body[first_non_ws]))) {
+        ++first_non_ws;
+    }
+    const bool looks_json = (lower_url.find(".json") != std::string::npos) ||
+                            (first_non_ws < resp.body.size() &&
+                             (resp.body[first_non_ws] == '[' || resp.body[first_non_ws] == '{'));
+    if (looks_json) {
         result = parseJsonText(resp.body, source_label);
     } else {
         result = parseDelimitedText(resp.body, source_label);

@@ -62,10 +62,10 @@ void drawFrontierWeightsTab(const AppState& state) {
     const float lw = std::max(1.5f, 1.9f * uiScale());
 
     // Subplot 1: Markowitz Efficient Frontier + All Institutional Portfolios
-    if (ImPlot::BeginPlot("Markowitz Efficient Frontier & Multi-Strategy Comparison",
+    if (beginInteractivePlot("Markowitz Efficient Frontier & Multi-Strategy Comparison",
                           ImVec2(left_w, plot_h), ImPlotFlags_Crosshairs)) {
         ImPlot::SetupAxes("Annualized Volatility (%)", "Expected Annual Return (%)",
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_None);
 
         if (!suite.frontier.empty()) {
             std::vector<double> fx(suite.frontier.size()), fy(suite.frontier.size());
@@ -118,9 +118,9 @@ void drawFrontierWeightsTab(const AppState& state) {
 
     // Subplot 2: Active Strategy Weights vs Risk Contributions Bar Chart
     const auto& active = selectActiveStrategy(ps);
-    if (ImPlot::BeginPlot(("Weights vs Risk Contribution  |  " + active.strategy_name).c_str(),
+    if (beginInteractivePlot(("Weights vs Risk Contribution  |  " + active.strategy_name).c_str(),
                           ImVec2(right_w, plot_h))) {
-        ImPlot::SetupAxes("Asset", "Share (%)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Asset", "Share (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (active.ok && active.weights.size() == suite.asset_names.size()) {
             const size_t N = suite.asset_names.size();
             std::vector<double> x1(N), x2(N), w_pct(N), rc_pct(N);
@@ -231,12 +231,12 @@ void drawCovPcaHeatmapTab(const AppState& state) {
     }
 
     ImPlot::PushColormap(ImPlotColormap_RdBu);
-    if (ImPlot::BeginPlot("Clustered Correlation Matrix (HRP Seriation)", ImVec2(left_w, plot_h),
+    if (beginInteractivePlot("Clustered Correlation Matrix (HRP Seriation)", ImVec2(left_w, plot_h),
                           ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText)) {
         ImPlot::SetupAxes(nullptr, nullptr, ImPlotAxisFlags_NoGridLines | ImPlotAxisFlags_NoTickMarks,
                           ImPlotAxisFlags_NoGridLines | ImPlotAxisFlags_NoTickMarks | ImPlotAxisFlags_Invert);
-        ImPlot::SetupAxisLimits(ImAxis_X1, 0, N, ImPlotCond_Always);
-        ImPlot::SetupAxisLimits(ImAxis_Y1, 0, N, ImPlotCond_Always);
+        ImPlot::SetupAxisLimits(ImAxis_X1, 0, N, ImPlotCond_Once);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0, N, ImPlotCond_Once);
         ImPlot::SetupAxisTicks(ImAxis_X1, tick_pos.data(), N, tick_lbl.data());
         ImPlot::SetupAxisTicks(ImAxis_Y1, tick_pos.data(), N, tick_lbl.data());
         ImPlot::PlotHeatmap("##CorrHeat", heat.data(), N, N, -1.0, 1.0, "%.2f", ImPlotPoint(0, 0), ImPlotPoint(N, N));
@@ -247,11 +247,11 @@ void drawCovPcaHeatmapTab(const AppState& state) {
     if (side_by_side) ImGui::SameLine(0.0f, gap);
 
     // 2. PCA Scree Plot + Cumulative Variance + Marchenko-Pastur Noise Edge
-    if (ImPlot::BeginPlot("PCA Scree Plot & Marchenko-Pastur RMT Edge", ImVec2(right_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxis(ImAxis_X1, "Principal Component", ImPlotAxisFlags_AutoFit);
-        ImPlot::SetupAxis(ImAxis_Y1, "Eigenvalue", ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("PCA Scree Plot & Marchenko-Pastur RMT Edge", ImVec2(right_w, plot_h), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxis(ImAxis_X1, "Principal Component", ImPlotAxisFlags_None);
+        ImPlot::SetupAxis(ImAxis_Y1, "Eigenvalue", ImPlotAxisFlags_None);
         ImPlot::SetupAxis(ImAxis_Y2, "Cumulative Var (%)", ImPlotAxisFlags_Opposite);
-        ImPlot::SetupAxisLimits(ImAxis_Y2, 0.0, 105.0, ImPlotCond_Always);
+        ImPlot::SetupAxisLimits(ImAxis_Y2, 0.0, 105.0, ImPlotCond_Once);
 
         std::vector<double> pc_x(static_cast<size_t>(N));
         for (int i = 0; i < N; ++i) pc_x[static_cast<size_t>(i)] = static_cast<double>(i + 1);
@@ -367,7 +367,9 @@ void drawPairsScannerTab(AppState& state) {
             ImGui::TableSetColumnIndex(2); ImGui::Text("%.3f", pr.eg_adf_stat);
             ImGui::TableSetColumnIndex(3);
             ImGui::PushStyleColor(ImGuiCol_Text, pr.cointegrated_5pct ? ThemePalette::MintTeal : ThemePalette::TextSecondary);
-            ImGui::Text("%.4f", pr.eg_pvalue);
+            if (pr.eg_pvalue <= 0.00051) ImGui::TextUnformatted("< 0.001");
+            else if (pr.eg_pvalue >= 0.90) ImGui::TextUnformatted("> 0.90");
+            else ImGui::Text("%.4f", pr.eg_pvalue);
             ImGui::PopStyleColor();
             ImGui::TableSetColumnIndex(4); ImGui::Text("%.4f", pr.hedge_ratio_beta);
             ImGui::TableSetColumnIndex(5);
@@ -394,9 +396,9 @@ void drawPairsScannerTab(AppState& state) {
     const auto& sel_pair = arb.pairs[static_cast<size_t>(idx)];
     const std::string title = "Cointegrated Spread Z-Score: " + sel_pair.asset_a + " - (" +
                               fmtDec(sel_pair.hedge_ratio_beta, 3) + ") * " + sel_pair.asset_b;
-    if (ImPlot::BeginPlot(title.c_str(), ImVec2(-1.0f, -1.0f), ImPlotFlags_Crosshairs)) {
+    if (beginInteractivePlot(title.c_str(), ImVec2(-1.0f, -1.0f), ImPlotFlags_Crosshairs)) {
         ImPlot::SetupAxes(ps.has_date_x ? "Date" : "Period", "Spread Z-Score (sigma)",
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (ps.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         if (sel_pair.zscore_series.size() == ps.price_x.size() && !ps.price_x.empty()) {
@@ -435,9 +437,9 @@ void drawLeadLagGrangerTab(const AppState& state) {
     const float plot_h = std::max(dp(200.0f), avail_h * 0.56f);
 
     const std::string title = "Lead-Lag Cross-Correlation: Corr(" + xc.x_name + "[t], " + xc.y_name + "[t + lag])";
-    if (ImPlot::BeginPlot(title.c_str(), ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Lag k (k>0 => X leads Y)", "Cross-Correlation", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_None);
-        ImPlot::SetupAxisLimits(ImAxis_Y1, -1.0, 1.0, ImPlotCond_Always);
+    if (beginInteractivePlot(title.c_str(), ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs, false)) {
+        ImPlot::SetupAxes("Lag k (k>0 => X leads Y)", "Cross-Correlation", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, -1.0, 1.0, ImPlotCond_Once);
 
         std::vector<double> lx(xc.lags.size()), hi(xc.lags.size(), xc.conf_bound), lo(xc.lags.size(), -xc.conf_bound);
         for (size_t i = 0; i < xc.lags.size(); ++i) lx[i] = static_cast<double>(xc.lags[i]);
@@ -499,7 +501,7 @@ void drawLeadLagGrangerTab(const AppState& state) {
 } // namespace
 
 void drawPortfolioStatArbCenterWorkspace(AppState& state, float x, float y, float width, float height) {
-    if (state.portfolio.fitted_pipeline_gen != state.pipeline_generation &&
+    if (state.portfolio.attempted_pipeline_gen != state.pipeline_generation &&
         !state.working_table.empty() && !state.worker.status().busy) {
         state.runPortfolioAndStatArbAsync();
     }
@@ -550,7 +552,9 @@ void drawPortfolioStatArbCenterWorkspace(AppState& state, float x, float y, floa
         std::string pair_sub = "Cointegration Scanner";
         if (ps.stat_arb.ok && !ps.stat_arb.pairs.empty()) {
             const auto& top = ps.stat_arb.pairs.front();
-            pair_val = "p=" + fmtDec(top.eg_pvalue, 3);
+            if (top.eg_pvalue <= 0.00051) pair_val = "p < 0.001";
+            else if (top.eg_pvalue >= 0.90) pair_val = "p > 0.90";
+            else pair_val = "p=" + fmtDec(top.eg_pvalue, 3);
             pair_sub = top.asset_a + "/" + top.asset_b + " (Z=" + fmtDec(top.current_zscore, 1) + ")";
         }
         drawKpiCard("##ps_kpi5", "TOP COINT. PAIR", pair_val, pair_sub, ThemePalette::Violet, card_w, kKpiH);
@@ -741,7 +745,8 @@ void drawPortfolioStatArbRightPanel(AppState& state, float x, float y, float wid
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::SliderInt("##GrangerLags", &ps.granger_lags, 1, 8, "Granger Lags: %d");
         ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::SliderInt("##XcorrLag", &ps.xcorr_max_lag, 5, 40, "Max Lead-Lag: +/-%d")) {
+        ImGui::SliderInt("##XcorrLag", &ps.xcorr_max_lag, 5, 40, "Max Lead-Lag: +/-%d");
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
             state.updateSelectedPairCrossCorr();
         }
     }

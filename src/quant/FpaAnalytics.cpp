@@ -47,8 +47,12 @@ BudgetWaterfallReport computeBudgetWaterfall(const BudgetVarianceInputs& in) {
 
 BreakEvenReport computeBreakEvenAnalysis(const BreakEvenInputs& in) {
     BreakEvenReport rep;
+    if (!std::isfinite(in.unit_price) || !std::isfinite(in.unit_variable_cost) ||
+        !std::isfinite(in.fixed_costs) || !std::isfinite(in.current_units)) {
+        return rep;
+    }
     const double cm = in.unit_price - in.unit_variable_cost;
-    if (in.unit_price <= 1e-9 || cm <= 1e-9 || in.fixed_costs < 0.0) {
+    if (in.unit_price <= 1e-9 || cm <= 1e-9 || in.fixed_costs < 0.0 || in.current_units < 0.0) {
         return rep;
     }
 
@@ -154,7 +158,14 @@ SaasUnitInputs extractSaasInputsFromWorkbook(const data::Workbook& wb, bool* fou
 
 SaasUnitEconomicsReport computeSaasUnitEconomics(const SaasUnitInputs& in) {
     SaasUnitEconomicsReport rep;
-    if (in.current_mrr <= 0.0 || in.monthly_churn_rate <= 1e-6 || in.cac <= 0.0) {
+    if (!std::isfinite(in.current_mrr) || !std::isfinite(in.prior_year_mrr) ||
+        !std::isfinite(in.monthly_churn_rate) || !std::isfinite(in.gross_margin) ||
+        !std::isfinite(in.arpu_monthly) || !std::isfinite(in.cac) ||
+        !std::isfinite(in.cash_balance) || !std::isfinite(in.monthly_net_burn) ||
+        !std::isfinite(in.quarterly_sales_mkt) || !std::isfinite(in.quarterly_net_new_arr)) {
+        return rep;
+    }
+    if (in.current_mrr <= 0.0 || in.monthly_churn_rate <= 1e-6 || in.cac <= 0.0 || in.arpu_monthly <= 1e-6) {
         return rep;
     }
 

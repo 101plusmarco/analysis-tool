@@ -132,11 +132,13 @@ DataTable buildTableFromRows(const std::string& sheet_name,
         if (col_name.empty()) {
             col_name = "Col_" + std::to_string(c + 1);
         }
-        const int seen = name_counts[col_name]++;
-        if (seen > 0) {
-            col_name += "_" + std::to_string(seen + 1);
+        std::string candidate = col_name;
+        int suffix = 2;
+        while (name_counts.contains(candidate)) {
+            candidate = col_name + "_" + std::to_string(suffix++);
         }
-        table.columns[c].name = std::move(col_name);
+        name_counts[candidate] = 1;
+        table.columns[c].name = std::move(candidate);
         table.columns[c].raw_values.resize(num_rows);
     }
 
@@ -176,8 +178,45 @@ public:
     }
 
 private:
+    static constexpr int kMaxDepth = 128;
     std::string_view src_;
     size_t pos_ = 0;
+    int depth_ = 0;
+
+    static void appendUtf8(std::string& out, uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+
+    bool parseHex4(uint32_t& code_unit) {
+        if (pos_ + 4 > src_.size()) return false;
+        uint32_t val = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char ch = src_[pos_ + static_cast<size_t>(i)];
+            uint32_t d = 0;
+            if (ch >= '0' && ch <= '9') d = static_cast<uint32_t>(ch - '0');
+            else if (ch >= 'a' && ch <= 'f') d = static_cast<uint32_t>(10 + (ch - 'a'));
+            else if (ch >= 'A' && ch <= 'F') d = static_cast<uint32_t>(10 + (ch - 'A'));
+            else return false;
+            val = (val << 4) | d;
+        }
+        pos_ += 4;
+        code_unit = val;
+        return true;
+    }
 
     void skipWs() {
         while (pos_ < src_.size() && std::isspace(static_cast<unsigned char>(src_[pos_]))) {
@@ -247,14 +286,31 @@ private:
                     case 'n':  out.push_back('\n'); break;
                     case 'r':  out.push_back('\r'); break;
                     case 't':  out.push_back('\t'); break;
-                    case 'u':
-                        if (pos_ + 4 > src_.size()) {
+                    case 'u': {
+                        uint32_t cu = 0;
+                        if (!parseHex4(cu)) {
                             err = "Invalid unicode escape in JSON string";
                             return false;
                         }
-                        pos_ += 4;
-                        out.push_back('?');
+                        if (cu >= 0xD800u && cu <= 0xDBFFu) {
+                            if (pos_ + 2 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
+                                pos_ += 2;
+                                uint32_t lo = 0;
+                                if (!parseHex4(lo) || lo < 0xDC00u || lo > 0xDFFFu) {
+                                    err = "Invalid UTF-16 surrogate pair in JSON string";
+                                    return false;
+                                }
+                                const uint32_t cp = 0x10000u + (((cu - 0xD800u) << 10) | (lo - 0xDC00u));
+                                appendUtf8(out, cp);
+                            } else {
+                                err = "Lone high surrogate in JSON string";
+                                return false;
+                            }
+                        } else {
+                            appendUtf8(out, cu);
+                        }
                         break;
+                    }
                     default:
                         out.push_back(esc);
                         break;
@@ -292,17 +348,26 @@ private:
     }
 
     bool parseArray(JsonValue& out, std::string& err) {
+        if (depth_ >= kMaxDepth) {
+            err = "JSON nesting depth exceeded safety limit";
+            return false;
+        }
+        ++depth_;
         ++pos_; // skip '['
         JsonValue::Array arr;
         skipWs();
         if (pos_ < src_.size() && src_[pos_] == ']') {
             ++pos_;
+            --depth_;
             out.data = std::move(arr);
             return true;
         }
         while (pos_ < src_.size()) {
             JsonValue elem;
-            if (!parseValue(elem, err)) return false;
+            if (!parseValue(elem, err)) {
+                --depth_;
+                return false;
+            }
             arr.push_back(std::move(elem));
             skipWs();
             if (pos_ < src_.size() && src_[pos_] == ',') {
@@ -311,37 +376,53 @@ private:
             }
             if (pos_ < src_.size() && src_[pos_] == ']') {
                 ++pos_;
+                --depth_;
                 out.data = std::move(arr);
                 return true;
             }
+            --depth_;
             err = "Expected ',' or ']' in JSON array";
             return false;
         }
+        --depth_;
         err = "Unterminated JSON array";
         return false;
     }
 
     bool parseObject(JsonValue& out, std::string& err) {
+        if (depth_ >= kMaxDepth) {
+            err = "JSON nesting depth exceeded safety limit";
+            return false;
+        }
+        ++depth_;
         ++pos_; // skip '{'
         JsonValue::Object obj;
         skipWs();
         if (pos_ < src_.size() && src_[pos_] == '}') {
             ++pos_;
+            --depth_;
             out.data = std::move(obj);
             return true;
         }
         while (pos_ < src_.size()) {
             skipWs();
             std::string key;
-            if (!parseString(key, err)) return false;
+            if (!parseString(key, err)) {
+                --depth_;
+                return false;
+            }
             skipWs();
             if (pos_ >= src_.size() || src_[pos_] != ':') {
+                --depth_;
                 err = "Expected ':' in JSON object";
                 return false;
             }
             ++pos_;
             JsonValue val;
-            if (!parseValue(val, err)) return false;
+            if (!parseValue(val, err)) {
+                --depth_;
+                return false;
+            }
             obj.emplace_back(std::move(key), std::move(val));
             skipWs();
             if (pos_ < src_.size() && src_[pos_] == ',') {
@@ -350,12 +431,15 @@ private:
             }
             if (pos_ < src_.size() && src_[pos_] == '}') {
                 ++pos_;
+                --depth_;
                 out.data = std::move(obj);
                 return true;
             }
+            --depth_;
             err = "Expected ',' or '}' in JSON object";
             return false;
         }
+        --depth_;
         err = "Unterminated JSON object";
         return false;
     }
@@ -418,6 +502,12 @@ bool buildTableFromJsonColumnar(const std::string& sheet_name,
     for (const auto& [_, v] : obj) {
         const auto* arr = std::get_if<JsonValue::Array>(&v.data);
         if (!arr) return false;
+        for (const auto& elem : *arr) {
+            if (std::holds_alternative<JsonValue::Object>(elem.data) ||
+                std::holds_alternative<JsonValue::Array>(elem.data)) {
+                return false;
+            }
+        }
         max_rows = std::max(max_rows, arr->size());
     }
     if (obj.empty() || max_rows == 0) return false;
@@ -584,7 +674,8 @@ LoadResult parseJsonText(std::string_view content,
 
 LoadResult loadXlsxFile(const std::string& filepath) {
     LoadResult result;
-    if (!std::filesystem::exists(filepath)) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(filepath, ec) || ec) {
         result.error = "Excel file not found: " + filepath;
         return result;
     }
@@ -667,8 +758,9 @@ LoadResult loadXlsxFile(const std::string& filepath) {
 LoadResult loadWorkbookFromFile(const std::string& filepath) {
     LoadResult result;
     const std::filesystem::path p(filepath);
-    if (!std::filesystem::exists(p)) {
-        result.error = "File does not exist: " + filepath;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec) || ec) {
+        result.error = "File does not exist or is not a regular file: " + filepath;
         return result;
     }
 
@@ -686,6 +778,10 @@ LoadResult loadWorkbookFromFile(const std::string& filepath) {
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
+    if (ifs.bad()) {
+        result.error = "I/O error while reading file: " + filepath;
+        return result;
+    }
     const std::string content = oss.str();
 
     if (ext == ".json") {

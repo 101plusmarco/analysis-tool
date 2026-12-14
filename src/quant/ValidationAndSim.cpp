@@ -40,24 +40,24 @@ ForecastResult fitModelByKind(ForecastModelKind kind,
     switch (kind) {
         case ForecastModelKind::Sarimax: {
             SarimaxConfig sc = cfg.sarimax_cfg;
-            sc.seasonal_period = cfg.seasonal_period;
+            if (cfg.seasonal_period > 1) sc.seasonal_period = cfg.seasonal_period;
             return fitSarimax(y, horizon, sc, exog_tr, exog_fut);
         }
         case ForecastModelKind::AutoEts: {
             EtsConfig ec = cfg.ets_cfg;
-            ec.seasonal_period = cfg.seasonal_period;
+            if (cfg.seasonal_period > 1) ec.seasonal_period = cfg.seasonal_period;
             return fitAutoEts(y, horizon, ec);
         }
         case ForecastModelKind::Theta:
             return fitTheta(y, horizon, cfg.seasonal_period);
         case ForecastModelKind::ProphetAdditive: {
             ProphetConfig pc = cfg.prophet_cfg;
-            pc.seasonal_period = std::max(2, cfg.seasonal_period > 1 ? cfg.seasonal_period : 12);
+            if (cfg.seasonal_period > 1) pc.seasonal_period = cfg.seasonal_period;
             return fitProphetAdditive(y, horizon, pc, exog_tr, exog_fut);
         }
         case ForecastModelKind::KalmanRts: {
             KalmanConfig kc = cfg.kalman_cfg;
-            kc.seasonal_period = cfg.seasonal_period;
+            if (cfg.seasonal_period > 1) kc.seasonal_period = cfg.seasonal_period;
             return fitKalmanStateSpace(y, horizon, kc);
         }
         case ForecastModelKind::RegularizedLinear:
@@ -75,7 +75,8 @@ ForecastResult fitModelByKind(ForecastModelKind kind,
 ForecastResult buildWeightedEnsemble(const std::vector<const ForecastResult*>& models,
                                      const std::vector<double>& weights,
                                      int horizon,
-                                     size_t train_len) {
+                                     const std::vector<double>& actual_y) {
+    const size_t train_len = actual_y.size();
     ForecastResult ens;
     ens.model_name = "Ensemble Stack";
     ens.kind = ForecastModelKind::EnsembleStack;
@@ -124,7 +125,12 @@ ForecastResult buildWeightedEnsemble(const std::vector<const ForecastResult*>& m
                 fsum += weights[i] * models[i]->fitted[t];
             }
         }
-        if (wsum > 0.0) ens.fitted[t] = fsum / wsum;
+        if (wsum > 0.0) {
+            ens.fitted[t] = fsum / wsum;
+            if (std::isfinite(actual_y[t])) {
+                ens.residuals[t] = actual_y[t] - ens.fitted[t];
+            }
+        }
     }
 
     std::string summary = "Weighted Stack: ";
@@ -159,6 +165,7 @@ DieboldMarianoResult computeDieboldMariano(const std::vector<double>& errors_mod
     std::vector<double> d(n);
     double d_bar = 0.0;
     for (size_t t = 0; t < n; ++t) {
+        if (!std::isfinite(errors_model[t]) || !std::isfinite(errors_benchmark[t])) return res;
         d[t] = errors_model[t] * errors_model[t] - errors_benchmark[t] * errors_benchmark[t];
         d_bar += d[t];
     }
@@ -181,6 +188,7 @@ DieboldMarianoResult computeDieboldMariano(const std::vector<double>& errors_mod
         lrv += 2.0 * w * gk;
     }
 
+    if (!std::isfinite(lrv)) return res;
     if (lrv <= 1e-24) {
         res.statistic = 0.0;
         res.p_value = 1.0;
@@ -197,6 +205,7 @@ DieboldMarianoResult computeDieboldMariano(const std::vector<double>& errors_mod
     if (hln_num > 0.0) {
         dm *= std::sqrt(hln_num / nd);
     }
+    if (!std::isfinite(dm)) return res;
 
     res.statistic = dm;
     res.p_value = twoSidedNormalPValue(dm);
@@ -214,14 +223,22 @@ LeaderboardReport runWalkForwardLeaderboard(
     const std::atomic<bool>* cancel_flag) {
     LeaderboardReport report;
     const size_t n = y.size();
-    if (n < 28) {
-        report.error = "Need at least 28 finite observations for Walk-Forward Cross-Validation.";
+    if (n < 28 || cfg.forecast_horizon < 1) {
+        report.error = (cfg.forecast_horizon < 1)
+                           ? "Forecast horizon must be at least 1."
+                           : "Need at least 28 finite observations for Walk-Forward Cross-Validation.";
         return report;
+    }
+    for (double v : y) {
+        if (!std::isfinite(v)) {
+            report.error = "Walk-Forward Cross-Validation input contains non-finite values.";
+            return report;
+        }
     }
 
     const int cv_h = std::clamp(cfg.cv_horizon, 2, static_cast<int>(n / 5));
     const int max_possible_folds = std::max(1, static_cast<int>((n - 20) / static_cast<size_t>(cv_h)));
-    const int n_folds = std::clamp(cfg.cv_folds, 1, std::min(5, max_possible_folds));
+    const int n_folds = std::clamp(cfg.cv_folds, 1, std::min(10, max_possible_folds));
     const int step = std::max(1, cv_h / 2);
 
     // Expanding-window origins ending at n - cv_h
@@ -280,7 +297,16 @@ LeaderboardReport runWalkForwardLeaderboard(
         }
 
         std::vector<std::vector<double>> ex_tr, ex_fut;
-        if (!exog.empty() && exog[0].size() == n) {
+        bool valid_exog = !exog.empty();
+        if (valid_exog) {
+            for (const auto& col : exog) {
+                if (col.size() != n) {
+                    valid_exog = false;
+                    break;
+                }
+            }
+        }
+        if (valid_exog) {
             ex_tr.resize(exog.size());
             ex_fut.resize(exog.size());
             for (size_t c = 0; c < exog.size(); ++c) {
@@ -302,7 +328,8 @@ LeaderboardReport runWalkForwardLeaderboard(
                 accums[m].name = fc.model_name;
                 for (int h = 0; h < cv_h; ++h) {
                     const double actual = y[origin + static_cast<size_t>(h)];
-                    const double prev = y[origin + static_cast<size_t>(h) - 1];
+                    // Cumulative origin anchor avoids leaking unseen future actuals y[origin + h - 1]
+                    const double origin_val = y[origin - 1];
                     const double pred = fc.point_forecast[static_cast<size_t>(h)];
                     accums[m].y_true.push_back(actual);
                     accums[m].y_pred.push_back(pred);
@@ -311,7 +338,7 @@ LeaderboardReport runWalkForwardLeaderboard(
                     accums[m].hi80.push_back(fc.upper_80[static_cast<size_t>(h)]);
                     accums[m].lo95.push_back(fc.lower_95[static_cast<size_t>(h)]);
                     accums[m].hi95.push_back(fc.upper_95[static_cast<size_t>(h)]);
-                    accums[m].prev_actual.push_back(prev);
+                    accums[m].prev_actual.push_back(origin_val);
                 }
             }
             if (progress_cb) {
@@ -381,7 +408,10 @@ LeaderboardReport runWalkForwardLeaderboard(
 
     for (const auto& acc : accums) {
         if (acc.valid && !acc.y_true.empty()) {
-            report.entries.push_back(scoreAccum(acc));
+            auto entry = scoreAccum(acc);
+            if (std::isfinite(entry.rmse)) {
+                report.entries.push_back(std::move(entry));
+            }
         }
     }
 
@@ -453,16 +483,16 @@ LeaderboardReport runWalkForwardLeaderboard(
 
     std::vector<const ForecastResult*> ens_base_fc;
     std::vector<double> ens_base_w;
+    std::vector<const ModelCvAccum*> ens_cv_accs;
+    std::vector<double> ens_cv_w;
     for (size_t i = 0; i < top_k; ++i) {
         const ForecastModelKind k = report.entries[i].kind;
         for (const auto& a : accums) {
             if (a.kind == k && a.y_true.size() == oos_n) {
+                ens_cv_accs.push_back(&a);
+                ens_cv_w.push_back(raw_w[i]);
                 for (size_t j = 0; j < oos_n; ++j) {
                     ens_acc.y_pred[j] += raw_w[i] * a.y_pred[j];
-                    ens_acc.lo80[j] += raw_w[i] * a.lo80[j];
-                    ens_acc.hi80[j] += raw_w[i] * a.hi80[j];
-                    ens_acc.lo95[j] += raw_w[i] * a.lo95[j];
-                    ens_acc.hi95[j] += raw_w[i] * a.hi95[j];
                 }
                 break;
             }
@@ -473,6 +503,21 @@ LeaderboardReport runWalkForwardLeaderboard(
         }
     }
     for (size_t j = 0; j < oos_n; ++j) {
+        double within_var = 0.0;
+        double between_var = 0.0;
+        for (size_t i = 0; i < ens_cv_accs.size(); ++i) {
+            const auto& a = *ens_cv_accs[i];
+            const double half95 = 0.5 * (a.hi95[j] - a.lo95[j]);
+            const double sd_i = half95 / kZ95;
+            within_var += ens_cv_w[i] * sd_i * sd_i;
+            const double diff = a.y_pred[j] - ens_acc.y_pred[j];
+            between_var += ens_cv_w[i] * diff * diff;
+        }
+        const double total_sd = std::sqrt(std::max(within_var + between_var, 1e-18));
+        ens_acc.lo80[j] = ens_acc.y_pred[j] - kZ80 * total_sd;
+        ens_acc.hi80[j] = ens_acc.y_pred[j] + kZ80 * total_sd;
+        ens_acc.lo95[j] = ens_acc.y_pred[j] - kZ95 * total_sd;
+        ens_acc.hi95[j] = ens_acc.y_pred[j] + kZ95 * total_sd;
         ens_acc.errors[j] = ens_acc.y_true[j] - ens_acc.y_pred[j];
     }
 
@@ -480,13 +525,15 @@ LeaderboardReport runWalkForwardLeaderboard(
         double nw = 0.0;
         for (double w : ens_base_w) nw += w;
         for (double& w : ens_base_w) w /= nw;
-        auto ens_fc = buildWeightedEnsemble(ens_base_fc, ens_base_w, cfg.forecast_horizon, n);
+        auto ens_fc = buildWeightedEnsemble(ens_base_fc, ens_base_w, cfg.forecast_horizon, y);
         ens_fc.model_name = "Ensemble Stack (Top-3)";
         report.full_forecasts.push_back(std::move(ens_fc));
 
         auto ens_entry = scoreAccum(ens_acc);
-        ens_entry.ensemble_weight = 1.0;
-        report.entries.push_back(std::move(ens_entry));
+        if (std::isfinite(ens_entry.rmse)) {
+            ens_entry.ensemble_weight = 1.0;
+            report.entries.push_back(std::move(ens_entry));
+        }
     }
 
     // Re-sort including Ensemble Stack & compute Diebold-Mariano vs #1 benchmark
@@ -527,8 +574,10 @@ MonteCarloResult runMonteCarloSimulation(
     MonteCarloResult res;
     res.process = cfg.process;
     const std::vector<double> y = extractFiniteSeries(raw_series);
-    if (y.size() < 12 || cfg.horizon < 1 || cfg.num_paths < 100) {
-        res.error = "Need at least 12 observations for Monte Carlo simulation.";
+    if (y.size() < 12 || cfg.horizon < 1 || cfg.num_paths < 100 ||
+        !std::isfinite(cfg.periods_per_year) || !std::isfinite(cfg.drift_shock_annual) ||
+        !std::isfinite(cfg.vol_multiplier) || !std::isfinite(cfg.level_shock_pct)) {
+        res.error = "Need at least 12 observations and finite parameters for Monte Carlo simulation.";
         return res;
     }
 
@@ -566,14 +615,15 @@ MonteCarloResult runMonteCarloSimulation(
     const double sigma_per = std::sqrt(var_per);
 
     const double ppy = std::max(1.0, cfg.periods_per_year);
-    const double drift_shock_per = cfg.drift_shock_annual / ppy;
+    const double add_scale = all_pos ? 1.0 : std::max(std::abs(res.start_level), 1.0);
+    const double drift_shock_per = (cfg.drift_shock_annual / ppy) * add_scale;
     const double vol_mult = std::clamp(cfg.vol_multiplier, 0.25, 4.0);
     const double eff_sigma = sigma_per * vol_mult;
 
     // Calibrate Merton Jump parameters from |r - mu| > 2.5*sigma tail observations
     double jump_lambda = 0.02;
-    double jump_mu = -0.02 * vol_mult;
-    double jump_sigma = std::max(eff_sigma * 2.0, 0.01);
+    double jump_mu = -0.02 * vol_mult * add_scale;
+    double jump_sigma = std::max(eff_sigma * 2.0, 0.01 * add_scale);
     if (cfg.process == MonteCarloProcess::MertonJumpDiffusion) {
         std::vector<double> jumps;
         for (double r : inc) {
@@ -597,8 +647,9 @@ MonteCarloResult runMonteCarloSimulation(
         t_fit = fitStudentTMle(inc);
         if (!t_fit.converged || t_fit.df <= 2.05) {
             t_fit.mu = mu_per;
-            t_fit.scale = sigma_per;
             t_fit.df = 5.0;
+            // Match empirical variance: Var(scale * t_df) = scale^2 * df / (df - 2)
+            t_fit.scale = sigma_per * std::sqrt((t_fit.df - 2.0) / t_fit.df);
         }
     }
 
@@ -618,11 +669,13 @@ MonteCarloResult runMonteCarloSimulation(
     std::uniform_int_distribution<size_t> idx_dist(0, m - 1);
     std::uniform_real_distribution<double> u01(0.0, 1.0);
 
-    // Jump-compensated drift for Merton
+    // Jump-compensated & Ito-adjusted drift for multiplicative GBM/Merton
+    const double ito_adj = all_pos ? (-0.5 * (eff_sigma * eff_sigma - sigma_per * sigma_per)) : 0.0;
+    const double jump_exp = std::clamp(jump_mu + 0.5 * jump_sigma * jump_sigma, -10.0, 10.0);
     const double jump_comp = (cfg.process == MonteCarloProcess::MertonJumpDiffusion && all_pos)
-                                 ? (jump_lambda * (std::exp(jump_mu + 0.5 * jump_sigma * jump_sigma) - 1.0))
+                                 ? (jump_lambda * (std::exp(jump_exp) - 1.0))
                                  : 0.0;
-    const double gbm_drift = mu_per + drift_shock_per - jump_comp;
+    const double gbm_drift = mu_per + drift_shock_per + ito_adj - jump_comp;
 
     for (int p = 0; p < n_paths; ++p) {
         if ((p & 511) == 0) {

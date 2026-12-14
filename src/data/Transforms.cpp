@@ -47,7 +47,7 @@ void syncRawValuesFromNumeric(Column& col) {
 }
 
 double computeQuantileSorted(const std::vector<double>& sorted, double p) {
-    if (sorted.empty()) return kNaN;
+    if (sorted.empty() || !std::isfinite(p)) return kNaN;
     if (sorted.size() == 1) return sorted.front();
     const double clamped = std::clamp(p, 0.0, 1.0);
     const double idx = clamped * static_cast<double>(sorted.size() - 1);
@@ -274,7 +274,12 @@ DataTable joinTablesOnDate(const DataTable& left,
             Column dst;
             dst.name = sc.name;
             if (used_names.contains(dst.name)) {
-                dst.name = src.name + "_" + sc.name;
+                std::string base = src.name + "_" + sc.name;
+                dst.name = base;
+                int suffix = 2;
+                while (used_names.contains(dst.name)) {
+                    dst.name = base + "_" + std::to_string(suffix++);
+                }
             }
             used_names.insert(dst.name);
             dst.type = sc.type;
@@ -471,6 +476,13 @@ DataTable applyResampling(const DataTable& input, ResampleFrequency freq, Resamp
 
     if (buckets.empty()) return input;
 
+    for (auto& [_, bucket] : buckets) {
+        std::stable_sort(bucket.row_indices.begin(), bucket.row_indices.end(),
+                         [&](size_t a, size_t b) {
+                             return date_col.numeric_values[a] < date_col.numeric_values[b];
+                         });
+    }
+
     DataTable out;
     out.name = input.name;
     out.columns.resize(input.columns.size());
@@ -535,7 +547,7 @@ DataTable applyResampling(const DataTable& input, ResampleFrequency freq, Resamp
 }
 
 DataTable applyWinsorization(const DataTable& input, double tail_fraction) {
-    if (input.empty() || tail_fraction <= 0.0) return input;
+    if (input.empty() || !std::isfinite(tail_fraction) || tail_fraction <= 0.0) return input;
     const double p_low = std::clamp(tail_fraction, 0.0, 0.25);
     const double p_high = 1.0 - p_low;
 
@@ -575,22 +587,29 @@ double estimateBoxCoxLambda(const std::vector<double>& values) {
     const size_t n = pos.size();
     if (n < 3) return 1.0;
 
+    const auto [min_it, max_it] = std::minmax_element(pos.begin(), pos.end());
+    if (*max_it - *min_it <= 1e-12) return 1.0;
+
     auto profileLogLik = [&](double lam) {
         std::vector<double> y(n);
         double mean = 0.0;
         for (size_t i = 0; i < n; ++i) {
             y[i] = (std::abs(lam) < 1e-6) ? std::log(pos[i])
                                           : (std::pow(pos[i], lam) - 1.0) / lam;
+            if (!std::isfinite(y[i])) return -std::numeric_limits<double>::infinity();
             mean += y[i];
         }
         mean /= static_cast<double>(n);
+        if (!std::isfinite(mean)) return -std::numeric_limits<double>::infinity();
         double sse = 0.0;
         for (double v : y) {
             const double d = v - mean;
             sse += d * d;
         }
+        if (!std::isfinite(sse)) return -std::numeric_limits<double>::infinity();
         const double var = std::max(sse / static_cast<double>(n), 1e-18);
-        return -0.5 * static_cast<double>(n) * std::log(var) + (lam - 1.0) * sum_log;
+        const double ll = -0.5 * static_cast<double>(n) * std::log(var) + (lam - 1.0) * sum_log;
+        return std::isfinite(ll) ? ll : -std::numeric_limits<double>::infinity();
     };
 
     // Coarse grid search over [-2, 2] then golden-section refinement

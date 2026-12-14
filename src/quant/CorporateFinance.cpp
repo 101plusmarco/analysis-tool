@@ -15,15 +15,28 @@ double safeDiv(double num, double den, double fallback = 0.0) noexcept {
 }
 
 const data::Column* findColMatching(const data::Workbook& wb,
-                                    std::initializer_list<const char*> keywords) {
-    for (const auto& sheet : wb.sheets) {
-        for (const auto& col : sheet.columns) {
-            if (col.type != data::ColumnType::Numeric) continue;
-            const std::string low = data::toLowerAscii(col.name);
-            for (const char* kw : keywords) {
-                if (low.find(kw) != std::string::npos) {
-                    return &col;
-                }
+                                    std::initializer_list<const char*> keywords,
+                                    std::initializer_list<const char*> exclude_substrings = {}) {
+    auto isExcluded = [&](const std::string& low) {
+        for (const char* ex : exclude_substrings) {
+            if (low.find(ex) != std::string::npos) return true;
+        }
+        return false;
+    };
+    // Priority order: keyword priority outer, exact match before substring match
+    for (const char* kw : keywords) {
+        for (const auto& sheet : wb.sheets) {
+            for (const auto& col : sheet.columns) {
+                if (col.type != data::ColumnType::Numeric) continue;
+                const std::string low = data::toLowerAscii(col.name);
+                if (low == kw && !isExcluded(low)) return &col;
+            }
+        }
+        for (const auto& sheet : wb.sheets) {
+            for (const auto& col : sheet.columns) {
+                if (col.type != data::ColumnType::Numeric) continue;
+                const std::string low = data::toLowerAscii(col.name);
+                if (low.find(kw) != std::string::npos && !isExcluded(low)) return &col;
             }
         }
     }
@@ -71,9 +84,9 @@ std::vector<FinancialPeriodRow> extractFinancialStatements(const data::Workbook&
     const auto* gp_col     = findColMatching(wb, {"gross_profit", "gross profit"});
     const auto* opex_col   = findColMatching(wb, {"opex", "operating_exp", "sga", "marketing"});
     const auto* ebitda_col = findColMatching(wb, {"ebitda"});
-    const auto* ebit_col   = findColMatching(wb, {"ebit", "operating_income", "operating income"});
+    const auto* ebit_col   = findColMatching(wb, {"ebit", "operating_income", "operating income"}, {"ebitda"});
     const auto* int_col    = findColMatching(wb, {"interest_exp", "interest exp", "interest"});
-    const auto* cash_col   = findColMatching(wb, {"cash"});
+    const auto* cash_col   = findColMatching(wb, {"cash_and_equiv", "cash_balance", "cash"}, {"flow", "from_op", "_cf"});
     const auto* ar_col     = findColMatching(wb, {"receivable", "ar_"});
     const auto* inv_col    = findColMatching(wb, {"inventory"});
     const auto* cliab_col  = findColMatching(wb, {"current_liab", "current liab"});
@@ -174,14 +187,14 @@ CorporateAnalysisReport computeCorporateAnalysis(const std::vector<FinancialPeri
         r.roe = safeDiv(ann_ni, p.equity);
         r.roa = safeDiv(ann_ni, p.total_assets);
         const double nopat = ann_ebit * (1.0 - std::clamp(tax_rate, 0.0, 0.6));
-        const double invested_cap = std::max(1e-6, p.total_debt + p.equity - p.cash);
-        r.roic = safeDiv(nopat, invested_cap);
+        const double invested_cap = p.total_debt + p.equity - p.cash;
+        r.roic = (invested_cap > 1e-6) ? safeDiv(nopat, invested_cap) : 0.0;
 
         r.current_ratio = safeDiv(p.current_assets, p.current_liabilities);
         r.quick_ratio = safeDiv(p.cash + p.receivables, p.current_liabilities);
         r.debt_to_equity = safeDiv(p.total_debt, p.equity);
         r.net_debt_to_ebitda = safeDiv(p.total_debt - p.cash, ann_ebitda);
-        r.interest_coverage = safeDiv(p.ebit, std::max(p.interest_expense, 1e-6));
+        r.interest_coverage = (p.interest_expense > 1e-6) ? safeDiv(p.ebit, p.interest_expense) : 0.0;
 
         if (i >= 1 && std::abs(periods[i - 1].revenue) > 1e-9) {
             r.rev_qoq = (p.revenue - periods[i - 1].revenue) / std::abs(periods[i - 1].revenue);
@@ -240,24 +253,26 @@ CorporateAnalysisReport computeCorporateAnalysis(const std::vector<FinancialPeri
     // =========================================================================
     {
         auto& z = rep.altman_z;
-        const double ta = std::max(cur.total_assets, 1e-6);
-        const double wc = cur.current_assets - cur.current_liabilities;
-        // Retained earnings proxy: 65% of shareholders' equity if not separately reported
-        const double retained_earnings = cur.equity * 0.65;
+        const double ta = cur.total_assets;
         const double total_liab = std::max(cur.total_assets - cur.equity, cur.total_debt + cur.current_liabilities);
-        const double mkt_cap = std::max(1.0, market_price_per_share * cur.shares_diluted);
+        if (ta > 1e-6 && total_liab > 1e-6) {
+            const double wc = cur.current_assets - cur.current_liabilities;
+            // Retained earnings proxy: 65% of shareholders' equity if not separately reported
+            const double retained_earnings = cur.equity * 0.65;
+            const double mkt_cap = std::max(1.0, market_price_per_share * cur.shares_diluted);
 
-        z.x1_wc_ta = wc / ta;
-        z.x2_re_ta = retained_earnings / ta;
-        z.x3_ebit_ta = rep.ttm_ebit / ta;
-        z.x4_mcap_tl = mkt_cap / std::max(total_liab, 1e-6);
-        z.x5_sales_ta = rep.ttm_revenue / ta;
-        z.z_score = 1.2 * z.x1_wc_ta + 1.4 * z.x2_re_ta + 3.3 * z.x3_ebit_ta +
-                    0.6 * z.x4_mcap_tl + 1.0 * z.x5_sales_ta;
-        if (z.z_score > 2.99) z.zone = "Safe Zone (>2.99)";
-        else if (z.z_score >= 1.81) z.zone = "Grey Zone (1.81-2.99)";
-        else z.zone = "Distress Risk (<1.81)";
-        z.ok = std::isfinite(z.z_score);
+            z.x1_wc_ta = wc / ta;
+            z.x2_re_ta = retained_earnings / ta;
+            z.x3_ebit_ta = rep.ttm_ebit / ta;
+            z.x4_mcap_tl = mkt_cap / total_liab;
+            z.x5_sales_ta = rep.ttm_revenue / ta;
+            z.z_score = 1.2 * z.x1_wc_ta + 1.4 * z.x2_re_ta + 3.3 * z.x3_ebit_ta +
+                        0.6 * z.x4_mcap_tl + 1.0 * z.x5_sales_ta;
+            if (z.z_score > 2.99) z.zone = "Safe Zone (>2.99)";
+            else if (z.z_score >= 1.81) z.zone = "Grey Zone (1.81-2.99)";
+            else z.zone = "Distress Risk (<1.81)";
+            z.ok = std::isfinite(z.z_score);
+        }
     }
 
     // Helper: sum flow metric over trailing year ending at `end_idx` (inclusive)

@@ -55,7 +55,8 @@ FactorRegressionReport runFactorRegression(
         }
     }
 
-    const double rf_per = risk_free_annual / std::max(1.0, periods_per_year);
+    const double ppy = std::max(1.0, periods_per_year);
+    const double rf_per = risk_free_annual / ppy;
     Eigen::MatrixXd X(static_cast<Eigen::Index>(n), static_cast<Eigen::Index>(k + 1));
     Eigen::VectorXd y(static_cast<Eigen::Index>(n));
     for (size_t i = 0; i < n; ++i) {
@@ -64,6 +65,11 @@ FactorRegressionReport runFactorRegression(
         for (size_t j = 0; j < k; ++j) {
             X(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j + 1)) = factor_returns[j][i];
         }
+    }
+    if (!X.allFinite() || !y.allFinite() ||
+        Eigen::ColPivHouseholderQR<Eigen::MatrixXd>(X).rank() < X.cols()) {
+        rep.error = "Multivariate OLS failed (non-finite inputs or rank-deficient factor matrix).";
+        return rep;
     }
 
     const OlsResult ols = solveOls(X, y);
@@ -83,9 +89,14 @@ FactorRegressionReport runFactorRegression(
     const double sst = (y.array() - y_mean).square().sum();
     const double sse = ols.residuals.squaredNorm();
     const double ssr = std::max(0.0, sst - sse);
-    rep.f_stat = (sse > 1e-24 && df_model > 0.0) ? ((ssr / df_model) / (sse / df_resid)) : 0.0;
-    // Large-sample F * k ~ Chi2(k) p-value
-    rep.f_pvalue = chiSquareSurvival(rep.f_stat * df_model, df_model);
+    if (sse <= 1e-24 && ssr > 1e-24 && df_model > 0.0) {
+        rep.f_stat = std::numeric_limits<double>::infinity();
+        rep.f_pvalue = 0.0;
+    } else {
+        rep.f_stat = (sse > 1e-24 && df_model > 0.0) ? ((ssr / df_model) / (sse / df_resid)) : 0.0;
+        // Large-sample F * k ~ Chi2(k) p-value
+        rep.f_pvalue = chiSquareSurvival(rep.f_stat * df_model, df_model);
+    }
 
     rep.fitted.resize(n);
     rep.residuals.resize(n);
@@ -97,8 +108,8 @@ FactorRegressionReport runFactorRegression(
     const auto r_stats = computeColumnStats("Residuals", rep.residuals);
     rep.residual_jb_pvalue = r_stats.jarque_bera_pvalue;
 
-    rep.total_ann_return_pct = (y_mean + rf_per) * periods_per_year * 100.0;
-    rep.alpha_ann_pct = ols.beta(0) * periods_per_year * 100.0;
+    rep.total_ann_return_pct = (y_mean + rf_per) * ppy * 100.0;
+    rep.alpha_ann_pct = ols.beta(0) * ppy * 100.0;
 
     rep.coefs.resize(k + 1);
     rep.coefs[0].name = "Alpha (Intercept)";
@@ -113,7 +124,7 @@ FactorRegressionReport runFactorRegression(
     for (size_t j = 0; j < k; ++j) {
         const Eigen::Index col = static_cast<Eigen::Index>(j + 1);
         const double f_mean = X.col(col).mean();
-        const double contrib = ols.beta(col) * f_mean * periods_per_year * 100.0;
+        const double contrib = ols.beta(col) * f_mean * ppy * 100.0;
         explained += contrib;
 
         rep.coefs[j + 1].name = factor_names[j];
@@ -146,13 +157,24 @@ CapmRollingReport runCapmAnalysis(
         return rep;
     }
 
-    const double rf_per = risk_free_annual / std::max(1.0, periods_per_year);
+    const double ppy = std::max(1.0, periods_per_year);
+    const double rf_per = risk_free_annual / ppy;
     Eigen::MatrixXd X(static_cast<Eigen::Index>(n), 2);
     Eigen::VectorXd y(static_cast<Eigen::Index>(n));
     for (size_t i = 0; i < n; ++i) {
         X(static_cast<Eigen::Index>(i), 0) = 1.0;
         X(static_cast<Eigen::Index>(i), 1) = benchmark_returns[i] - rf_per;
         y(static_cast<Eigen::Index>(i)) = asset_returns[i] - rf_per;
+    }
+    if (!X.allFinite() || !y.allFinite()) {
+        rep.error = "CAPM input contains non-finite values.";
+        return rep;
+    }
+    const double bench_mean = X.col(1).mean();
+    const double bench_var = (X.col(1).array() - bench_mean).square().sum();
+    if (bench_var <= 1e-18 || Eigen::ColPivHouseholderQR<Eigen::MatrixXd>(X).rank() < 2) {
+        rep.error = "CAPM regression failed (zero benchmark variance).";
+        return rep;
     }
 
     const OlsResult full = solveOls(X, y);
@@ -161,17 +183,18 @@ CapmRollingReport runCapmAnalysis(
         return rep;
     }
 
-    rep.alpha_ann = full.beta(0) * periods_per_year;
+    rep.alpha_ann = full.beta(0) * ppy;
     rep.beta = full.beta(1);
     rep.alpha_tstat = full.t_stats(0);
     rep.beta_tstat = full.t_stats(1);
     rep.r_squared = full.r_squared;
     rep.jensen_alpha = rep.alpha_ann;
 
-    // Rolling CAPM Alpha & Beta
-    const int win = std::clamp(rolling_window, 10, static_cast<int>(n / 2));
+    // Rolling CAPM Alpha & Beta (guard lo <= hi for 12 <= n <= 19)
+    const int max_win = static_cast<int>(n / 2);
+    const int win = (max_win >= 10) ? std::clamp(rolling_window, 10, max_win) : max_win;
     rep.window = win;
-    if (n >= static_cast<size_t>(win + 2)) {
+    if (win >= 6 && n >= static_cast<size_t>(win + 2)) {
         const size_t out_n = n - static_cast<size_t>(win) + 1;
         rep.rolling_indices.reserve(out_n);
         rep.rolling_beta.reserve(out_n);
@@ -197,7 +220,7 @@ CapmRollingReport runCapmAnalysis(
                 sxy += dx * dy;
             }
             const double b = (sxx > 1e-18) ? (sxy / sxx) : 0.0;
-            const double a = (my - b * mx) * periods_per_year;
+            const double a = (my - b * mx) * ppy;
             const double r2 = (sxx > 1e-18 && syy > 1e-18) ? std::clamp((sxy * sxy) / (sxx * syy), 0.0, 1.0) : 0.0;
 
             rep.rolling_indices.push_back(end - 1);

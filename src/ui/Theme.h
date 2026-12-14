@@ -3,6 +3,7 @@
 #include <imgui.h>
 #include <implot.h>
 
+#include <cstdint>
 #include <string>
 
 namespace fiskal::ui {
@@ -43,6 +44,17 @@ void loadObsidianFonts();
 void applyObsidianTheme(float scale = 1.0f);
 
 // Restrained institutional UI primitives
+void notifyPlotsDataChanged() noexcept;
+uint64_t plotsDataEpoch() noexcept;
+bool beginInteractivePlot(const char* title_id,
+                          const ImVec2& size = ImVec2(-1.0f, 0.0f),
+                          ImPlotFlags flags = 0,
+                          bool fit_y = true);
+
+// Shared ImPlot axis & financial table formatters
+int formatAxisCompact(double value, char* buff, int size, void* user_data);
+std::string formatFinancialNumber(double value, double magnitude_ref = -1.0);
+
 void drawSectionHeader(const char* title, const char* right_hint = nullptr);
 void drawPillBadge(const char* text, const ImVec4& accent_color);
 void drawKpiCard(const char* id,

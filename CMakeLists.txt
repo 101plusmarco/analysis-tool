@@ -165,6 +165,11 @@ target_link_libraries(fiskal_core PUBLIC
     eigen3_iface
     OpenXLSX::OpenXLSX
 )
+if(MSVC)
+    target_compile_options(fiskal_core PRIVATE /W4)
+else()
+    target_compile_options(fiskal_core PRIVATE -Wall -Wextra)
+endif()
 
 if(WIN32)
     target_link_libraries(fiskal_core PUBLIC winhttp)
@@ -199,6 +204,11 @@ target_link_libraries(fiskals_analysis_tool PRIVATE
     imgui_bundle
     raylib
 )
+if(MSVC)
+    target_compile_options(fiskals_analysis_tool PRIVATE /W4)
+else()
+    target_compile_options(fiskals_analysis_tool PRIVATE -Wall -Wextra)
+endif()
 if(WIN32)
     # Windows native file dialog (GetOpenFileName / GetSaveFileName)
     target_link_libraries(fiskals_analysis_tool PRIVATE comdlg32)
@@ -238,4 +248,15 @@ if(FISKAL_BUILD_TESTS)
     )
     target_link_libraries(fiskal_phase5_tests PRIVATE fiskal_core)
     add_test(NAME fiskal_phase5_tests COMMAND fiskal_phase5_tests)
+
+    add_executable(fiskal_audit_regressions
+        tests/test_audit_regressions.cpp
+    )
+    target_link_libraries(fiskal_audit_regressions PRIVATE fiskal_core)
+    if(MSVC)
+        target_compile_options(fiskal_audit_regressions PRIVATE /W4)
+    else()
+        target_compile_options(fiskal_audit_regressions PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME fiskal_audit_regressions COMMAND fiskal_audit_regressions)
 endif()

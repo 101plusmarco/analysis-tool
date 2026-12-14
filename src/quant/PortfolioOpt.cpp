@@ -11,12 +11,17 @@ namespace {
 
 double computeEmpiricalCvar(const Eigen::MatrixXd& returns_T_x_N, const Eigen::VectorXd& w, double conf) {
     const Eigen::Index T = returns_T_x_N.rows();
-    if (T == 0 || w.size() != returns_T_x_N.cols()) return 0.0;
+    if (T == 0 || w.size() != returns_T_x_N.cols() || !std::isfinite(conf) ||
+        !returns_T_x_N.allFinite() || !w.allFinite()) {
+        return 0.0;
+    }
+    const double c_clamped = std::clamp(conf, 0.0, 1.0);
     Eigen::VectorXd losses = -(returns_T_x_N * w);
+    if (!losses.allFinite()) return 0.0;
     std::vector<double> sorted(losses.data(), losses.data() + T);
     std::sort(sorted.begin(), sorted.end());
     const size_t start = std::min<size_t>(static_cast<size_t>(T - 1),
-                                          static_cast<size_t>(std::floor(conf * static_cast<double>(T))));
+                                          static_cast<size_t>(std::floor(c_clamped * static_cast<double>(T))));
     double sum = 0.0;
     size_t cnt = 0;
     for (size_t i = start; i < sorted.size(); ++i) {
@@ -84,10 +89,33 @@ Eigen::VectorXd solveQuadraticBoxSimplex(const Eigen::MatrixXd& cov,
     return w;
 }
 
+// Exact max-return portfolio on the box simplex {w : lo <= w_i <= hi, sum w_i = 1}
+Eigen::VectorXd solveMaxReturnBoxSimplex(const Eigen::VectorXd& mu, double lo, double hi) {
+    const Eigen::Index N = mu.size();
+    Eigen::VectorXd w = Eigen::VectorXd::Constant(N, lo);
+    double rem = 1.0 - lo * static_cast<double>(N);
+    std::vector<Eigen::Index> ord(static_cast<size_t>(N));
+    std::iota(ord.begin(), ord.end(), 0);
+    std::sort(ord.begin(), ord.end(), [&](Eigen::Index a, Eigen::Index b) { return mu(a) > mu(b); });
+    for (Eigen::Index idx : ord) {
+        if (rem <= 1e-12) break;
+        const double add = std::min(hi - lo, rem);
+        w(idx) += add;
+        rem -= add;
+    }
+    return w;
+}
+
 // Single-linkage agglomerative clustering returning quasi-diagonalized leaf seriation order
 std::vector<int> computeHrpLeafOrder(const Eigen::MatrixXd& corr) {
     const int N = static_cast<int>(corr.rows());
-    if (N <= 1) return {0};
+    if (N <= 0) return {};
+    if (N == 1) return {0};
+    if (corr.cols() != N || !corr.allFinite()) {
+        std::vector<int> fallback(static_cast<size_t>(N));
+        std::iota(fallback.begin(), fallback.end(), 0);
+        return fallback;
+    }
 
     // Distance matrix d_ij = sqrt(0.5 * (1 - rho_ij))
     Eigen::MatrixXd dist(N, N);
@@ -143,7 +171,7 @@ std::vector<int> computeHrpLeafOrder(const Eigen::MatrixXd& corr) {
     }
 
     for (const auto& c : clusters) {
-        if (c.active) return c.leaves;
+        if (c.active && c.leaves.size() == static_cast<size_t>(N)) return c.leaves;
     }
     std::vector<int> fallback(static_cast<size_t>(N));
     std::iota(fallback.begin(), fallback.end(), 0);
@@ -220,7 +248,7 @@ CovarianceEstimate estimateCovariance(const Eigen::MatrixXd& returns_T_x_N,
     out.method = method;
     const Eigen::Index T = returns_T_x_N.rows();
     const Eigen::Index N = returns_T_x_N.cols();
-    if (T < 5 || N < 2) return out;
+    if (T < 5 || N < 2 || !returns_T_x_N.allFinite()) return out;
 
     const Eigen::RowVectorXd mean_per = returns_T_x_N.colwise().mean();
     const Eigen::MatrixXd centered = returns_T_x_N.rowwise() - mean_per;
@@ -357,6 +385,7 @@ PortfolioSolution optimizeMinVariance(const Eigen::MatrixXd& cov,
                                       const Eigen::MatrixXd& returns_T_x_N,
                                       const PortfolioConstraints& c) {
     const Eigen::Index N = cov.rows();
+    if (N <= 0 || cov.cols() != N || mu.size() != N || !cov.allFinite() || !mu.allFinite()) return {};
     const Eigen::VectorXd w = solveQuadraticBoxSimplex(cov, Eigen::VectorXd::Zero(N), c.min_weight, c.max_weight);
     return finalizeSolution("Min-Variance (Markowitz)", w, cov, mu, returns_T_x_N, c);
 }
@@ -366,6 +395,7 @@ PortfolioSolution optimizeMaxSharpe(const Eigen::MatrixXd& cov,
                                     const Eigen::MatrixXd& returns_T_x_N,
                                     const PortfolioConstraints& c) {
     const Eigen::Index N = cov.rows();
+    if (N <= 0 || cov.cols() != N || mu.size() != N || !cov.allFinite() || !mu.allFinite()) return {};
     double lo = c.min_weight, hi = c.max_weight;
     sanitizeBoxBounds(N, lo, hi);
 
@@ -420,14 +450,15 @@ PortfolioSolution optimizeTargetReturn(const Eigen::MatrixXd& cov,
                                        const Eigen::MatrixXd& returns_T_x_N,
                                        const PortfolioConstraints& c) {
     const Eigen::Index N = cov.rows();
+    if (N <= 0 || cov.cols() != N || mu.size() != N || !cov.allFinite() || !mu.allFinite()) return {};
     double lo = c.min_weight, hi = c.max_weight;
     sanitizeBoxBounds(N, lo, hi);
 
     // Bisect lambda in min 0.5 w^T Sigma w - lambda mu^T w to hit target return cleanly
     const Eigen::VectorXd w_minv = solveQuadraticBoxSimplex(cov, Eigen::VectorXd::Zero(N), lo, hi, 400);
     const double r_min = w_minv.dot(mu);
-    const Eigen::VectorXd w_maxr = projectOntoBoxSimplex(mu * 1e4, lo, hi);
-    const double r_max = w_maxr.dot(mu);
+    const Eigen::VectorXd w_maxr = solveMaxReturnBoxSimplex(mu, lo, hi);
+    const double r_max = std::max(r_min, w_maxr.dot(mu));
 
     const double target = std::clamp(c.target_return, r_min, r_max);
     if (target <= r_min + 1e-9) {
@@ -462,6 +493,7 @@ PortfolioSolution optimizeBlackLitterman(const Eigen::MatrixXd& cov,
                                          Eigen::VectorXd* eq_returns_out,
                                          Eigen::VectorXd* post_returns_out) {
     const Eigen::Index N = cov.rows();
+    if (N <= 0 || cov.cols() != N || !cov.allFinite()) return {};
     // Prior market equilibrium weights (inverse-volatility proxy when market caps unavailable)
     Eigen::VectorXd w_eq = cov.diagonal().cwiseMax(1e-12).cwiseSqrt().cwiseInverse();
     w_eq /= w_eq.sum();
@@ -505,10 +537,15 @@ PortfolioSolution optimizeBlackLitterman(const Eigen::MatrixXd& cov,
             Omega_inv(k, k) = 1.0 / std::max(omega_kk, 1e-12);
         }
 
-        const Eigen::MatrixXd tau_cov_inv = tau_cov.ldlt().solve(Eigen::MatrixXd::Identity(N, N));
+        const Eigen::LDLT<Eigen::MatrixXd> tau_ldlt(tau_cov + Eigen::MatrixXd::Identity(N, N) * 1e-10);
+        if (tau_ldlt.info() != Eigen::Success) return {};
+        const Eigen::MatrixXd tau_cov_inv = tau_ldlt.solve(Eigen::MatrixXd::Identity(N, N));
         const Eigen::MatrixXd M = tau_cov_inv + P.transpose() * Omega_inv * P;
-        const Eigen::MatrixXd M_inv = M.ldlt().solve(Eigen::MatrixXd::Identity(N, N));
+        const Eigen::LDLT<Eigen::MatrixXd> m_ldlt(M);
+        if (m_ldlt.info() != Eigen::Success) return {};
+        const Eigen::MatrixXd M_inv = m_ldlt.solve(Eigen::MatrixXd::Identity(N, N));
         const Eigen::VectorXd post_excess = M_inv * (tau_cov_inv * pi_excess + P.transpose() * Omega_inv * Q);
+        if (!post_excess.allFinite() || !M_inv.allFinite()) return {};
 
         mu_bl = post_excess.array() + c.risk_free_annual;
         cov_bl = cov + M_inv;
@@ -527,6 +564,7 @@ PortfolioSolution optimizeRiskParityErc(const Eigen::MatrixXd& cov,
                                         const Eigen::MatrixXd& returns_T_x_N,
                                         const PortfolioConstraints& c) {
     const Eigen::Index N = cov.rows();
+    if (N <= 0 || cov.cols() != N || mu.size() != N || !cov.allFinite() || !mu.allFinite()) return {};
     const double inv_n = 1.0 / static_cast<double>(N);
 
     // Spinu (2013) exact cyclic coordinate descent for Equal Risk Contribution (ERC):
@@ -561,6 +599,10 @@ PortfolioSolution optimizeHrp(const Eigen::MatrixXd& cov,
                               const PortfolioConstraints& c,
                               std::vector<int>* leaf_order_out) {
     const Eigen::Index N = cov.rows();
+    if (N <= 0 || cov.cols() != N || corr.rows() != N || corr.cols() != N || mu.size() != N ||
+        !cov.allFinite() || !mu.allFinite()) {
+        return {};
+    }
     const std::vector<int> order = computeHrpLeafOrder(corr);
     if (leaf_order_out) *leaf_order_out = order;
 
@@ -601,6 +643,10 @@ PortfolioSolution optimizeMinCvar(const Eigen::MatrixXd& cov,
                                   const PortfolioConstraints& c) {
     const Eigen::Index T = returns_T_x_N.rows();
     const Eigen::Index N = returns_T_x_N.cols();
+    if (T <= 0 || N <= 0 || cov.rows() != N || cov.cols() != N || mu.size() != N ||
+        !returns_T_x_N.allFinite() || !cov.allFinite() || !mu.allFinite()) {
+        return {};
+    }
     double lo = c.min_weight, hi = c.max_weight;
     sanitizeBoxBounds(N, lo, hi);
 
@@ -728,7 +774,7 @@ PortfolioOptimizationSuite runFullPortfolioSuite(
     // Build 25-point Markowitz Efficient Frontier
     double lo = constraints.min_weight, hi = constraints.max_weight;
     sanitizeBoxBounds(N, lo, hi);
-    const Eigen::VectorXd w_maxr = projectOntoBoxSimplex(mu * 1e4, lo, hi);
+    const Eigen::VectorXd w_maxr = solveMaxReturnBoxSimplex(mu, lo, hi);
     const double r_min = suite.min_variance.expected_return;
     const double r_max = std::max(r_min + 1e-6, w_maxr.dot(mu));
 

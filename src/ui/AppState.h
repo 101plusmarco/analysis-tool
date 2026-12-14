@@ -67,10 +67,13 @@ struct ForecastLabState {
     // Cached series snapshot aligned to current results
     std::string fitted_series_name;
     uint64_t fitted_pipeline_gen = 0;
+    uint64_t attempted_pipeline_gen = 0;
+    std::string attempted_series_name;
     std::vector<double> hist_x;
     std::vector<double> hist_y;
     bool has_date_x = false;
     double step_x = 1.0;
+    data::CalendarStep calendar_step = data::CalendarStep::FixedSeconds;
 
     // Async compute outputs
     quant::EconometricDiagnosticsReport econ;
@@ -90,6 +93,8 @@ struct RiskFactorsState {
     std::string benchmark_col_name;
 
     uint64_t fitted_pipeline_gen = 0;
+    uint64_t attempted_pipeline_gen = 0;
+    std::string attempted_series_name;
     std::string target_name;
     std::vector<double> ret_x;
     bool has_date_x = false;
@@ -120,8 +125,11 @@ struct PortfolioStatArbState {
     int xcorr_max_lag = 20;
 
     uint64_t fitted_pipeline_gen = 0;
+    uint64_t attempted_pipeline_gen = 0;
     std::vector<double> price_x;
     bool has_date_x = false;
+    std::vector<std::string> cached_asset_names;
+    Eigen::MatrixXd cached_returns;
     quant::PortfolioOptimizationSuite opt_suite;
     quant::StatArbScanReport stat_arb;
     quant::CrossCorrelationResult xcorr;
@@ -153,6 +161,7 @@ struct DerivativesRatesState {
     uint64_t synced_pipeline_gen = 0;
 
     quant::OptionInputs opt_in;
+    double spot_slider_anchor = 100.0;
     int binomial_steps = 150;
     double market_option_price = 6.50;
     double smile_skew = -0.18;
@@ -166,6 +175,7 @@ struct DerivativesRatesState {
     quant::BondInputs bond_in;
     double bond_market_price = 960.0;
     double solved_bond_ytm = 0.05;
+    bool solved_bond_ytm_ok = true;
     quant::BondAnalyticsResult bond_res;
 
     std::vector<double> curve_tenors = {0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0};
@@ -177,6 +187,8 @@ struct DerivativesRatesState {
 struct SignalsBacktestState {
     int active_subtab = 0; // 0=Backtest & Trade Log, 1=HMM Regimes & Change-Points, 2=Decomp & FFT, 3=Indicators & Anomalies
     uint64_t fitted_pipeline_gen = 0;
+    uint64_t attempted_pipeline_gen = 0;
+    std::string attempted_series_name;
 
     int decomp_mode = 0; // 0=STL, 1=Hodrick-Prescott
     double hp_lambda = 1600.0;
@@ -208,11 +220,15 @@ struct AppState {
     data::TransformPipelineConfig pipeline_cfg;
     double fitted_boxcox_lambda = 0.5;
     quant::DatasetHealthReport health_report;
+    std::vector<size_t> raw_col_missing_counts;
+    uint64_t workbook_gen = 0;
     uint64_t pipeline_generation = 0;
 
     // Phase 2: Forecast Lab state
     ForecastLabState forecast;
     uint64_t forecast_job_gen = 0;
+    uint64_t vol_job_gen = 0;
+    uint64_t mc_job_gen = 0;
 
     // Phase 3: Risk & Factors + Portfolio & Stat-Arb state
     RiskFactorsState risk;
@@ -228,9 +244,6 @@ struct AppState {
     DerivativesRatesState derivatives;
     SignalsBacktestState signals;
     uint64_t signals_job_gen = 0;
-
-    // Background worker
-    quant::WorkerPool worker;
 
     // Navigation & layout
     WorkspaceTab active_tab = WorkspaceTab::DataEtl;
@@ -301,6 +314,9 @@ struct AppState {
 
     const quant::ColumnDescriptiveStats* activeSeriesStats() const noexcept;
     int activeSeriesColumnIndex() const noexcept;
+
+    // Declared last so background worker joins before any state members are destroyed
+    quant::WorkerPool worker;
 };
 
 // Native file dialogs (Win32 on Windows, fallback path prompt otherwise)

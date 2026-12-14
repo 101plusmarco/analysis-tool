@@ -284,8 +284,9 @@ void testDescriptiveStatsAndDistributions() {
     auto st_const = computeColumnStats("Const", {5.0, 5.0, 5.0, 5.0, 5.0});
     EXPECT_NEAR(st_const.mean, 5.0, 1e-12);
     EXPECT_NEAR(st_const.std_dev, 0.0, 1e-12);
-    EXPECT(std::isfinite(st_const.jarque_bera_stat));
-    EXPECT(std::isfinite(st_const.jarque_bera_pvalue));
+    EXPECT(std::isnan(st_const.jarque_bera_stat));
+    EXPECT(std::isnan(st_const.jarque_bera_pvalue));
+    EXPECT(!st_const.reject_normality_5pct);
 }
 
 void testSampleDatasetsAndRoundTripExports() {

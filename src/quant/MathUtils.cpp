@@ -255,9 +255,7 @@ NelderMeadResult nelderMeadMinimize(
     res.params = simplex[order[0]];
     res.fval = fvals[order[0]];
     res.iterations = iter;
-    if (!res.converged && std::isfinite(res.fval) && res.fval < 1e290) {
-        res.converged = true;
-    }
+    res.converged = res.converged && std::isfinite(res.fval) && res.fval < 1e200;
     return res;
 }
 
@@ -265,7 +263,7 @@ OlsResult solveOls(const Eigen::MatrixXd& X, const Eigen::VectorXd& y) {
     OlsResult out;
     const Eigen::Index n = X.rows();
     const Eigen::Index k = X.cols();
-    if (n <= k || k == 0 || y.size() != n) return out;
+    if (n <= k || k == 0 || y.size() != n || !X.allFinite() || !y.allFinite()) return out;
 
     Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(X);
     if (qr.rank() < k) {
@@ -298,7 +296,8 @@ OlsResult solveOls(const Eigen::MatrixXd& X, const Eigen::VectorXd& y) {
         out.se(j) = std::sqrt(std::max(cov(j, j), 1e-24));
         out.t_stats(j) = out.beta(j) / out.se(j);
     }
-    out.ok = out.beta.allFinite();
+    out.ok = out.beta.allFinite() && out.se.allFinite() && out.t_stats.allFinite() &&
+             std::isfinite(out.sigma2);
     return out;
 }
 
@@ -306,6 +305,9 @@ Eigen::VectorXd solveRidge(const Eigen::MatrixXd& X,
                            const Eigen::VectorXd& y,
                            const Eigen::VectorXd& penalties) {
     const Eigen::Index k = X.cols();
+    if (k == 0 || X.rows() == 0 || X.rows() != y.size() || !X.allFinite() || !y.allFinite()) {
+        return {};
+    }
     Eigen::MatrixXd A = X.transpose() * X;
     for (Eigen::Index j = 0; j < k; ++j) {
         const double lam = (j < penalties.size()) ? penalties(j) : 0.0;

@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,20 @@ std::string fmtNum(double v, int prec = 3) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
     return buf;
+}
+
+std::string fmtAdfPval(double p) {
+    if (!std::isfinite(p)) return "N/A";
+    if (p <= 0.00051) return "< 0.001";
+    if (p >= 0.95) return "> 0.95";
+    return fmtNum(p, 4);
+}
+
+std::string fmtKpssPval(double p) {
+    if (!std::isfinite(p)) return "N/A";
+    if (p <= 0.01) return "<= 0.01";
+    if (p >= 0.10) return ">= 0.10";
+    return fmtNum(p, 4);
 }
 
 std::string fmtCompact(double v) {
@@ -54,6 +70,29 @@ void drawDiagRow(const char* label, const std::string& value, const ImVec4* colo
     if (appFonts().mono_regular) ImGui::PopFont();
 }
 
+std::string fmtAdfPvalCompact(double p) {
+    if (!std::isfinite(p)) return "N/A";
+    if (p <= 0.00051) return "<0.001";
+    if (p >= 0.95) return ">0.95";
+    return fmtNum(p, 3);
+}
+
+std::string fmtKpssPvalCompact(double p) {
+    if (!std::isfinite(p)) return "N/A";
+    if (p <= 0.01) return "<=0.01";
+    if (p >= 0.10) return ">=0.10";
+    return fmtNum(p, 3);
+}
+
+void drawRightAlignedCell(const std::string& text, const ImVec4* color = nullptr) {
+    if (color) ImGui::PushStyleColor(ImGuiCol_Text, *color);
+    const float w = ImGui::CalcTextSize(text.c_str()).x;
+    const float av = ImGui::GetContentRegionAvail().x;
+    if (av > w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + av - w);
+    ImGui::TextUnformatted(text.c_str());
+    if (color) ImGui::PopStyleColor();
+}
+
 void drawForecastFanTab(AppState& state) {
     const auto& fl = state.forecast;
     const auto& fc = fl.active_forecast;
@@ -61,17 +100,115 @@ void drawForecastFanTab(AppState& state) {
     const float plot_h = std::max(dp(230.0f), avail_h * 0.65f);
     const float lw = std::max(1.6f, 2.0f * uiScale());
 
-    if (ImPlot::BeginPlot(("Forecast & Prediction Ribbons  |  " +
+    const bool has_hist = !fl.hist_x.empty() && !fl.hist_y.empty();
+    const bool has_forecast = has_hist && fc.converged && !fc.point_forecast.empty() &&
+                              fc.lower_80.size() == fc.point_forecast.size() &&
+                              fc.upper_80.size() == fc.point_forecast.size() &&
+                              fc.lower_95.size() == fc.point_forecast.size() &&
+                              fc.upper_95.size() == fc.point_forecast.size();
+
+    // Precompute calendar-exact forecast timestamps and Y-axis bounds with ~8% vertical headroom
+    std::vector<double> fcx, fcy, lo80, hi80, lo95, hi95;
+    double y_min = std::numeric_limits<double>::infinity();
+    double y_max = -std::numeric_limits<double>::infinity();
+    auto trackY = [&](double v) {
+        if (std::isfinite(v)) {
+            if (v < y_min) y_min = v;
+            if (v > y_max) y_max = v;
+        }
+    };
+
+    if (has_hist) {
+        for (double v : fl.hist_y) trackY(v);
+        if (fl.show_fitted_overlay && fc.fitted.size() == fl.hist_x.size()) {
+            for (double v : fc.fitted) trackY(v);
+        }
+        if (fl.show_kalman_smoother && fc.smoothed_state.size() == fl.hist_x.size()) {
+            for (double v : fc.smoothed_state) trackY(v);
+        }
+    }
+
+    if (has_forecast) {
+        const size_t H = fc.point_forecast.size();
+        fcx.resize(H + 1);
+        fcy.resize(H + 1);
+        lo80.resize(H + 1);
+        hi80.resize(H + 1);
+        lo95.resize(H + 1);
+        hi95.resize(H + 1);
+        fcx[0] = fl.hist_x.back();
+        fcy[0] = fl.hist_y.back();
+        lo80[0] = hi80[0] = lo95[0] = hi95[0] = fl.hist_y.back();
+        for (size_t h = 0; h < H; ++h) {
+            fcx[h + 1] = fl.has_date_x
+                             ? data::advanceUtcTimestamp(fl.hist_x.back(), static_cast<int>(h + 1),
+                                                         fl.calendar_step, fl.step_x)
+                             : (fl.hist_x.back() + fl.step_x * static_cast<double>(h + 1));
+            fcy[h + 1] = fc.point_forecast[h];
+            lo80[h + 1] = fc.lower_80[h];
+            hi80[h + 1] = fc.upper_80[h];
+            lo95[h + 1] = fc.lower_95[h];
+            hi95[h + 1] = fc.upper_95[h];
+            trackY(fcy[h + 1]);
+            trackY(lo95[h + 1]);
+            trackY(hi95[h + 1]);
+        }
+    }
+
+    double mag_ref = 0.0;
+    if (has_forecast) {
+        for (double v : fc.point_forecast) {
+            if (std::isfinite(v)) mag_ref = std::max(mag_ref, std::abs(v));
+        }
+    }
+    if (mag_ref <= 0.0 && has_hist) {
+        for (double v : fl.hist_y) {
+            if (std::isfinite(v)) mag_ref = std::max(mag_ref, std::abs(v));
+        }
+    }
+
+    static uint64_t last_fc_epoch = 0;
+    static std::string last_fc_model;
+    static size_t last_fc_h = 0;
+    static double last_fc_tail = 0.0;
+    static bool last_show_fit = false;
+    static bool last_show_smooth = false;
+    const double cur_tail = has_forecast ? fc.point_forecast.back() : 0.0;
+    const uint64_t cur_epoch = plotsDataEpoch();
+    const bool needs_refit = (last_fc_epoch != cur_epoch) ||
+                             (last_fc_model != fc.model_name) ||
+                             (last_fc_h != fc.point_forecast.size()) ||
+                             (last_fc_tail != cur_tail) ||
+                             (last_show_fit != fl.show_fitted_overlay) ||
+                             (last_show_smooth != fl.show_kalman_smoother);
+    if (needs_refit) {
+        last_fc_epoch = cur_epoch;
+        last_fc_model = fc.model_name;
+        last_fc_h = fc.point_forecast.size();
+        last_fc_tail = cur_tail;
+        last_show_fit = fl.show_fitted_overlay;
+        last_show_smooth = fl.show_kalman_smoother;
+        ImPlot::SetNextAxisToFit(ImAxis_X1);
+    }
+
+    if (beginInteractivePlot(("Forecast & Prediction Ribbons  |  " +
                            (fc.model_name.empty() ? std::string("Not Fitted") : fc.model_name)).c_str(),
-                          ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs)) {
+                          ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs, false)) {
         ImPlot::SetupAxes(fl.has_date_x ? "Date" : "Observation",
                           fl.fitted_series_name.empty() ? "Value" : fl.fitted_series_name.c_str(),
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        ImPlot::SetupAxisFormat(ImAxis_Y1, formatAxisCompact);
         if (fl.has_date_x) {
             ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
         }
+        if (std::isfinite(y_min) && std::isfinite(y_max)) {
+            const double span = y_max - y_min;
+            const double pad = (span > 1e-12) ? (span * 0.08) : std::max(std::abs(y_max) * 0.08, 1.0);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, y_min - pad, y_max + pad,
+                                    needs_refit ? ImPlotCond_Always : ImPlotCond_Once);
+        }
 
-        if (!fl.hist_x.empty() && !fl.hist_y.empty()) {
+        if (has_hist) {
             ImPlotSpec hist_spec;
             hist_spec.LineColor = ThemePalette::Cobalt;
             hist_spec.LineWeight = lw;
@@ -79,7 +216,7 @@ void drawForecastFanTab(AppState& state) {
                              fl.hist_x.data(), fl.hist_y.data(),
                              static_cast<int>(fl.hist_x.size()), hist_spec);
 
-            // Optional in-sample fitted curve or Kalman RTS smoothed state
+            // Optional in-sample fitted curve (translucent slate-cyan, distinct from future amber)
             if (fl.show_fitted_overlay && fc.fitted.size() == fl.hist_x.size()) {
                 std::vector<double> fx, fy;
                 fx.reserve(fl.hist_x.size());
@@ -92,8 +229,8 @@ void drawForecastFanTab(AppState& state) {
                 }
                 if (!fx.empty()) {
                     ImPlotSpec fit_spec;
-                    fit_spec.LineColor = ImVec4(0.961f, 0.651f, 0.137f, 0.55f);
-                    fit_spec.LineWeight = lw * 0.7f;
+                    fit_spec.LineColor = ImVec4(0.380f, 0.780f, 0.860f, 0.72f);
+                    fit_spec.LineWeight = lw * 0.78f;
                     ImPlot::PlotLine("In-Sample Fitted", fx.data(), fy.data(), static_cast<int>(fx.size()), fit_spec);
                 }
             }
@@ -107,36 +244,140 @@ void drawForecastFanTab(AppState& state) {
             }
 
             // Forecast + 80% / 95% shaded confidence ribbons anchored to last historical point
-            if (fc.converged && !fc.point_forecast.empty()) {
-                const size_t H = fc.point_forecast.size();
-                std::vector<double> fcx(H + 1), fcy(H + 1);
-                std::vector<double> lo80(H + 1), hi80(H + 1), lo95(H + 1), hi95(H + 1);
-                fcx[0] = fl.hist_x.back();
-                fcy[0] = fl.hist_y.back();
-                lo80[0] = hi80[0] = lo95[0] = hi95[0] = fl.hist_y.back();
-                for (size_t h = 0; h < H; ++h) {
-                    fcx[h + 1] = fl.hist_x.back() + fl.step_x * static_cast<double>(h + 1);
-                    fcy[h + 1] = fc.point_forecast[h];
-                    lo80[h + 1] = fc.lower_80[h];
-                    hi80[h + 1] = fc.upper_80[h];
-                    lo95[h + 1] = fc.lower_95[h];
-                    hi95[h + 1] = fc.upper_95[h];
-                }
+            if (has_forecast) {
+                const int n_fc = static_cast<int>(fcx.size());
 
                 ImPlotSpec r95;
                 r95.FillColor = ThemePalette::Amber;
                 r95.FillAlpha = 0.12f;
-                ImPlot::PlotShaded("95% Prediction Interval", fcx.data(), lo95.data(), hi95.data(), static_cast<int>(H + 1), r95);
+                ImPlot::PlotShaded("95% Prediction Interval", fcx.data(), lo95.data(), hi95.data(), n_fc, r95);
 
                 ImPlotSpec r80;
                 r80.FillColor = ThemePalette::Amber;
                 r80.FillAlpha = 0.24f;
-                ImPlot::PlotShaded("80% Prediction Interval", fcx.data(), lo80.data(), hi80.data(), static_cast<int>(H + 1), r80);
+                ImPlot::PlotShaded("80% Prediction Interval", fcx.data(), lo80.data(), hi80.data(), n_fc, r80);
 
                 ImPlotSpec fc_spec;
                 fc_spec.LineColor = ThemePalette::Amber;
                 fc_spec.LineWeight = lw * 1.15f;
-                ImPlot::PlotLine("Point Forecast", fcx.data(), fcy.data(), static_cast<int>(H + 1), fc_spec);
+                ImPlot::PlotLine("Point Forecast", fcx.data(), fcy.data(), n_fc, fc_spec);
+
+                // Vertical dashed "Forecast Origin" divider at the last historical observation
+                const double origin_x = fl.hist_x.back();
+                const ImPlotRect lim = ImPlot::GetPlotLimits();
+                if (origin_x >= lim.X.Min && origin_x <= lim.X.Max) {
+                    ImDrawList* dl = ImPlot::GetPlotDrawList();
+                    ImPlot::PushPlotClipRect();
+                    const ImVec2 p_top = ImPlot::PlotToPixels(ImPlotPoint(origin_x, lim.Y.Max));
+                    const ImVec2 p_bot = ImPlot::PlotToPixels(ImPlotPoint(origin_x, lim.Y.Min));
+                    const ImU32 dash_col = IM_COL32(230, 237, 247, 115);
+                    const float dash_len = dp(5.5f);
+                    const float gap_len = dp(4.0f);
+                    for (float py = p_top.y; py < p_bot.y; py += dash_len + gap_len) {
+                        const float y_end = std::min(py + dash_len, p_bot.y);
+                        dl->AddLine(ImVec2(p_top.x, py), ImVec2(p_top.x, y_end), dash_col, 1.25f);
+                    }
+
+                    const char* tag = "Forecast Origin";
+                    const ImVec2 tsz = ImGui::CalcTextSize(tag);
+                    const float pad_x = dp(5.0f);
+                    const float pad_y = dp(2.0f);
+                    const ImVec2 plot_pos = ImPlot::GetPlotPos();
+                    const ImVec2 plot_sz = ImPlot::GetPlotSize();
+                    float bx = p_top.x + dp(5.0f);
+                    if (bx + tsz.x + 2.0f * pad_x > plot_pos.x + plot_sz.x - dp(4.0f)) {
+                        bx = p_top.x - tsz.x - 2.0f * pad_x - dp(5.0f);
+                    }
+                    const float by = p_top.y + dp(6.0f);
+                    dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + tsz.x + 2.0f * pad_x, by + tsz.y + 2.0f * pad_y),
+                                      IM_COL32(19, 23, 32, 220), dp(3.0f));
+                    dl->AddRect(ImVec2(bx, by), ImVec2(bx + tsz.x + 2.0f * pad_x, by + tsz.y + 2.0f * pad_y),
+                                IM_COL32(245, 166, 35, 140), dp(3.0f), 0, 1.0f);
+                    dl->AddText(ImVec2(bx + pad_x, by + pad_y), IM_COL32(245, 166, 35, 235), tag);
+                    ImPlot::PopPlotClipRect();
+                }
+            }
+
+            // Interactive hover crosshair tooltip snapping to nearest historical or forecast point
+            if (ImPlot::IsPlotHovered()) {
+                const ImPlotPoint mp = ImPlot::GetPlotMousePos();
+                const double origin_x = fl.hist_x.back();
+                ImDrawList* dl = ImPlot::GetPlotDrawList();
+
+                if (has_forecast && mp.x > origin_x && fcx.size() > 1) {
+                    size_t best_k = 1;
+                    double best_dist = std::abs(fcx[1] - mp.x);
+                    for (size_t k = 2; k < fcx.size(); ++k) {
+                        const double d = std::abs(fcx[k] - mp.x);
+                        if (d < best_dist) {
+                            best_dist = d;
+                            best_k = k;
+                        }
+                    }
+                    const ImVec2 pt_px = ImPlot::PlotToPixels(ImPlotPoint(fcx[best_k], fcy[best_k]));
+                    ImPlot::PushPlotClipRect();
+                    dl->AddCircleFilled(pt_px, dp(4.2f), IM_COL32(245, 166, 35, 255));
+                    dl->AddCircle(pt_px, dp(6.5f), IM_COL32(245, 166, 35, 140), 0, 1.5f);
+                    ImPlot::PopPlotClipRect();
+
+                    if (ImGui::BeginTooltip()) {
+                        if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+                        const std::string x_lbl = fl.has_date_x
+                                                      ? data::formatUtcDate(fcx[best_k])
+                                                      : ("Obs " + std::to_string(fl.hist_y.size() + best_k));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::Amber);
+                        ImGui::Text("Forecast t+%zu  |  %s", best_k, x_lbl.c_str());
+                        ImGui::PopStyleColor();
+                        ImGui::Separator();
+                        ImGui::Text("Point Forecast:  %s", formatFinancialNumber(fcy[best_k], mag_ref).c_str());
+                        ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
+                        ImGui::Text("80%% Interval:    [%s, %s]",
+                                    formatFinancialNumber(lo80[best_k], mag_ref).c_str(),
+                                    formatFinancialNumber(hi80[best_k], mag_ref).c_str());
+                        ImGui::Text("95%% Interval:    [%s, %s]",
+                                    formatFinancialNumber(lo95[best_k], mag_ref).c_str(),
+                                    formatFinancialNumber(hi95[best_k], mag_ref).c_str());
+                        ImGui::PopStyleColor();
+                        if (appFonts().mono_regular) ImGui::PopFont();
+                        ImGui::EndTooltip();
+                    }
+                } else {
+                    auto it = std::lower_bound(fl.hist_x.begin(), fl.hist_x.end(), mp.x);
+                    size_t idx = (it == fl.hist_x.end())
+                                     ? (fl.hist_x.size() - 1)
+                                     : static_cast<size_t>(std::distance(fl.hist_x.begin(), it));
+                    if (idx > 0 && std::abs(fl.hist_x[idx - 1] - mp.x) < std::abs(fl.hist_x[idx] - mp.x)) {
+                        --idx;
+                    }
+                    const ImVec2 pt_px = ImPlot::PlotToPixels(ImPlotPoint(fl.hist_x[idx], fl.hist_y[idx]));
+                    ImPlot::PushPlotClipRect();
+                    dl->AddCircleFilled(pt_px, dp(4.2f), IM_COL32(79, 140, 255, 255));
+                    dl->AddCircle(pt_px, dp(6.5f), IM_COL32(79, 140, 255, 140), 0, 1.5f);
+                    ImPlot::PopPlotClipRect();
+
+                    if (ImGui::BeginTooltip()) {
+                        if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+                        const std::string x_lbl = fl.has_date_x
+                                                      ? data::formatUtcDate(fl.hist_x[idx])
+                                                      : ("Obs " + std::to_string(idx + 1));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::Cobalt);
+                        ImGui::Text("Historical  |  %s", x_lbl.c_str());
+                        ImGui::PopStyleColor();
+                        ImGui::Separator();
+                        ImGui::Text("Actual:          %s", formatFinancialNumber(fl.hist_y[idx], mag_ref).c_str());
+                        if (fl.show_fitted_overlay && idx < fc.fitted.size() && std::isfinite(fc.fitted[idx])) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.380f, 0.780f, 0.860f, 1.0f));
+                            ImGui::Text("In-Sample Fit:   %s", formatFinancialNumber(fc.fitted[idx], mag_ref).c_str());
+                            ImGui::PopStyleColor();
+                            ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
+                            ImGui::Text("Residual:        %s",
+                                        formatFinancialNumber(fl.hist_y[idx] - fc.fitted[idx], mag_ref).c_str());
+                            ImGui::PopStyleColor();
+                        }
+                        if (appFonts().mono_regular) ImGui::PopFont();
+                        ImGui::EndTooltip();
+                    }
+                }
             }
         }
         ImPlot::EndPlot();
@@ -146,7 +387,7 @@ void drawForecastFanTab(AppState& state) {
 
     // Forecast horizon schedule table
     drawSectionHeader("FORECAST SCHEDULE",
-                      fc.converged ? fc.param_summary.c_str() : "Click Auto-Fit or Run All & Compare");
+                      fc.converged ? fc.param_summary.c_str() : "Click Run Active Model or Run All & Compare");
     if (fc.converged && !fc.point_forecast.empty()) {
         if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
         const ImGuiTableFlags tflags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg |
@@ -154,8 +395,8 @@ void drawForecastFanTab(AppState& state) {
                                        ImGuiTableFlags_SizingStretchSame;
         if (ImGui::BeginTable("##ForecastSchedule", 7, tflags, ImVec2(0.0f, 0.0f))) {
             ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("Step");
-            ImGui::TableSetupColumn(fl.has_date_x ? "Forecast Date" : "Index");
+            ImGui::TableSetupColumn("Step", ImGuiTableColumnFlags_WidthFixed, dp(56.0f));
+            ImGui::TableSetupColumn(fl.has_date_x ? "Forecast Date" : "Index", ImGuiTableColumnFlags_WidthFixed, dp(104.0f));
             ImGui::TableSetupColumn("Point Forecast");
             ImGui::TableSetupColumn("Lower 80%");
             ImGui::TableSetupColumn("Upper 80%");
@@ -169,18 +410,22 @@ void drawForecastFanTab(AppState& state) {
                 ImGui::Text("t+%zu", h + 1);
                 ImGui::TableSetColumnIndex(1);
                 if (fl.has_date_x && !fl.hist_x.empty()) {
-                    ImGui::TextUnformatted(data::formatUtcDate(fl.hist_x.back() + fl.step_x * static_cast<double>(h + 1)).c_str());
+                    const double ts = data::advanceUtcTimestamp(fl.hist_x.back(), static_cast<int>(h + 1),
+                                                                fl.calendar_step, fl.step_x);
+                    ImGui::TextUnformatted(data::formatUtcDate(ts).c_str());
                 } else {
                     ImGui::Text("%zu", fl.hist_y.size() + h + 1);
                 }
                 ImGui::TableSetColumnIndex(2);
-                ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::Amber);
-                ImGui::TextUnformatted(fmtNum(fc.point_forecast[h], 4).c_str());
-                ImGui::PopStyleColor();
-                ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(fmtNum(fc.lower_80[h], 4).c_str());
-                ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted(fmtNum(fc.upper_80[h], 4).c_str());
-                ImGui::TableSetColumnIndex(5); ImGui::TextUnformatted(fmtNum(fc.lower_95[h], 4).c_str());
-                ImGui::TableSetColumnIndex(6); ImGui::TextUnformatted(fmtNum(fc.upper_95[h], 4).c_str());
+                drawRightAlignedCell(formatFinancialNumber(fc.point_forecast[h], mag_ref), &ThemePalette::Amber);
+                ImGui::TableSetColumnIndex(3);
+                drawRightAlignedCell(h < fc.lower_80.size() ? formatFinancialNumber(fc.lower_80[h], mag_ref) : "N/A");
+                ImGui::TableSetColumnIndex(4);
+                drawRightAlignedCell(h < fc.upper_80.size() ? formatFinancialNumber(fc.upper_80[h], mag_ref) : "N/A");
+                ImGui::TableSetColumnIndex(5);
+                drawRightAlignedCell(h < fc.lower_95.size() ? formatFinancialNumber(fc.lower_95[h], mag_ref) : "N/A");
+                ImGui::TableSetColumnIndex(6);
+                drawRightAlignedCell(h < fc.upper_95.size() ? formatFinancialNumber(fc.upper_95[h], mag_ref) : "N/A");
             }
             ImGui::EndTable();
         }
@@ -296,8 +541,9 @@ void drawLeaderboardTab(AppState& state) {
         rmses[i] = lb.entries[i].rmse;
         labels[i] = lb.entries[i].model_name.c_str();
     }
-    if (ImPlot::BeginPlot("Out-of-Sample RMSE Comparison (Lower Is Better)", ImVec2(-1.0f, -1.0f))) {
-        ImPlot::SetupAxes("Model", "OOS RMSE", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("Out-of-Sample RMSE Comparison (Lower Is Better)", ImVec2(-1.0f, -1.0f))) {
+        ImPlot::SetupAxes("Model", "OOS RMSE", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        ImPlot::SetupAxisFormat(ImAxis_Y1, formatAxisCompact);
         ImPlot::SetupAxisTicks(ImAxis_X1, xs.data(), static_cast<int>(xs.size()), labels.data());
         ImPlotSpec bs;
         bs.FillColor = ThemePalette::Cobalt;
@@ -311,7 +557,7 @@ void drawLeaderboardTab(AppState& state) {
 void drawEconometricsTab(const AppState& state) {
     const auto& ec = state.forecast.econ;
     if (ec.sample_size < 12) {
-        ImGui::TextDisabled("Run Auto-Fit to compute ADF, KPSS, ACF/PACF, Ljung-Box, ARCH-LM & Durbin-Watson diagnostics.");
+        ImGui::TextDisabled("Click Run Active Model to compute ADF, KPSS, ACF/PACF, Ljung-Box, ARCH-LM & Durbin-Watson diagnostics.");
         return;
     }
 
@@ -323,9 +569,9 @@ void drawEconometricsTab(const AppState& state) {
     const float pw = side_by_side ? (avail_w - gap) * 0.5f : avail_w;
 
     auto drawCorrelogram = [&](const char* title, const std::vector<double>& vals, const ImVec4& col) {
-        if (ImPlot::BeginPlot(title, ImVec2(pw, plot_h), ImPlotFlags_Crosshairs)) {
-            ImPlot::SetupAxes("Lag", "Correlation", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_None);
-            ImPlot::SetupAxisLimits(ImAxis_Y1, -1.05, 1.05, ImPlotCond_Always);
+        if (beginInteractivePlot(title, ImVec2(pw, plot_h), ImPlotFlags_Crosshairs, false)) {
+            ImPlot::SetupAxes("Lag", "Correlation", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, -1.05, 1.05, ImPlotCond_Once);
             if (vals.size() > 1) {
                 const size_t L = vals.size() - 1;
                 std::vector<double> lags(L), corr(L), hi_b(L, ec.acf_conf_bound), lo_b(L, -ec.acf_conf_bound);
@@ -368,55 +614,56 @@ void drawEconometricsTab(const AppState& state) {
         ImGui::TableSetupColumn("Interpretation", ImGuiTableColumnFlags_WidthStretch, 2.0f);
         ImGui::TableHeadersRow();
 
-        auto addRow = [&](const char* name, double stat, double pval, const std::string& crit,
+        auto addRow = [&](const char* name, bool ok, double stat, const std::string& pval_str, const std::string& crit,
                           const std::string& spec, const char* interp, const ImVec4& col) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(name);
-            ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(fmtNum(stat, 4).c_str());
-            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(fmtNum(pval, 4).c_str());
-            ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(crit.c_str());
-            ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted(spec.c_str());
+            ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(ok ? fmtNum(stat, 4).c_str() : "N/A");
+            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(ok ? pval_str.c_str() : "N/A");
+            ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(ok ? crit.c_str() : "-");
+            ImGui::TableSetColumnIndex(4); ImGui::TextUnformatted(ok ? spec.c_str() : "-");
             ImGui::TableSetColumnIndex(5);
-            ImGui::PushStyleColor(ImGuiCol_Text, col);
-            ImGui::TextUnformatted(interp);
+            ImGui::PushStyleColor(ImGuiCol_Text, ok ? col : ThemePalette::TextMuted);
+            ImGui::TextUnformatted(ok ? interp : "Unavailable");
             ImGui::PopStyleColor();
         };
 
-        addRow("ADF Unit Root (Constant)", ec.adf_const.statistic, ec.adf_const.p_value,
+        addRow("ADF Unit Root (Constant)", ec.adf_const.ok, ec.adf_const.statistic, fmtAdfPval(ec.adf_const.p_value),
                fmtNum(ec.adf_const.crit_5pct, 3), "p=" + std::to_string(ec.adf_const.selected_lags),
                ec.adf_const.stationary_5pct ? "Reject Unit Root (Stationary)" : "Unit Root Likely (Diff Needed)",
                ec.adf_const.stationary_5pct ? ThemePalette::MintTeal : ThemePalette::Amber);
 
-        addRow("ADF Unit Root (Const+Trend)", ec.adf_trend.statistic, ec.adf_trend.p_value,
+        addRow("ADF Unit Root (Const+Trend)", ec.adf_trend.ok, ec.adf_trend.statistic, fmtAdfPval(ec.adf_trend.p_value),
                fmtNum(ec.adf_trend.crit_5pct, 3), "p=" + std::to_string(ec.adf_trend.selected_lags),
                ec.adf_trend.stationary_5pct ? "Trend-Stationary" : "Stochastic Trend",
                ec.adf_trend.stationary_5pct ? ThemePalette::MintTeal : ThemePalette::Amber);
 
-        addRow("KPSS Level Stationarity", ec.kpss_level.statistic, ec.kpss_level.p_value,
+        addRow("KPSS Level Stationarity", ec.kpss_level.ok, ec.kpss_level.statistic, fmtKpssPval(ec.kpss_level.p_value),
                fmtNum(ec.kpss_level.crit_5pct, 3), "bw=" + std::to_string(ec.kpss_level.bandwidth_lags),
                ec.kpss_level.stationary_5pct ? "Level Stationary (H0 Held)" : "Reject Level Stationarity",
                ec.kpss_level.stationary_5pct ? ThemePalette::MintTeal : ThemePalette::CoralRose);
 
-        addRow("KPSS Trend Stationarity", ec.kpss_trend.statistic, ec.kpss_trend.p_value,
+        addRow("KPSS Trend Stationarity", ec.kpss_trend.ok, ec.kpss_trend.statistic, fmtKpssPval(ec.kpss_trend.p_value),
                fmtNum(ec.kpss_trend.crit_5pct, 3), "bw=" + std::to_string(ec.kpss_trend.bandwidth_lags),
                ec.kpss_trend.stationary_5pct ? "Trend Stationary (H0 Held)" : "Reject Trend Stationarity",
                ec.kpss_trend.stationary_5pct ? ThemePalette::MintTeal : ThemePalette::CoralRose);
 
-        addRow("Ljung-Box Q-Test", ec.ljung_box.q_stat, ec.ljung_box.p_value,
+        addRow("Ljung-Box Q-Test", ec.ljung_box.ok, ec.ljung_box.q_stat, fmtNum(ec.ljung_box.p_value, 4),
                "alpha=0.05", "lags=" + std::to_string(ec.ljung_box.lags),
                ec.ljung_box.autocorrelation_detected ? "Significant Serial Correlation" : "White Noise Residuals",
                ec.ljung_box.autocorrelation_detected ? ThemePalette::Amber : ThemePalette::MintTeal);
 
-        addRow("Engle ARCH-LM Test", ec.arch_lm.lm_stat, ec.arch_lm.p_value,
+        addRow("Engle ARCH-LM Test", ec.arch_lm.ok, ec.arch_lm.lm_stat, fmtNum(ec.arch_lm.p_value, 4),
                "alpha=0.05", "q=" + std::to_string(ec.arch_lm.lags),
                ec.arch_lm.arch_effects_detected ? "Volatility Clustering (Use GARCH)" : "No Significant ARCH Effects",
                ec.arch_lm.arch_effects_detected ? ThemePalette::CoralRose : ThemePalette::MintTeal);
 
+        const bool dw_ok = std::isfinite(ec.durbin_watson);
         const char* dw_msg = (ec.durbin_watson < 1.5) ? "Positive Autocorrelation"
                              : (ec.durbin_watson > 2.5 ? "Negative Autocorrelation" : "Near Uncorrelated (~2.0)");
         const ImVec4 dw_col = (ec.durbin_watson >= 1.5 && ec.durbin_watson <= 2.5)
                                   ? ThemePalette::MintTeal : ThemePalette::Amber;
-        addRow("Durbin-Watson Statistic", ec.durbin_watson, std::numeric_limits<double>::quiet_NaN(),
+        addRow("Durbin-Watson Statistic", dw_ok, ec.durbin_watson, "N/A",
                "[1.5, 2.5]", "lag=1", dw_msg, dw_col);
 
         ImGui::EndTable();
@@ -444,9 +691,9 @@ void drawVolatilityTab(const AppState& state) {
     const float lw = std::max(1.5f, 1.85f * uiScale());
 
     // Subplot 1: Conditional Annualized Volatility History + Forward Curve
-    if (ImPlot::BeginPlot("Conditional Annualized Volatility (%) - EWMA / GARCH / GJR-GARCH",
+    if (beginInteractivePlot("Conditional Annualized Volatility (%) - EWMA / GARCH / GJR-GARCH",
                           ImVec2(left_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Return Period", "Ann. Volatility (%)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Return Period", "Ann. Volatility (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         const size_t n = active_v.cond_ann_vol.size();
         const size_t H = active_v.forecast_ann_vol.size();
 
@@ -467,7 +714,7 @@ void drawVolatilityTab(const AppState& state) {
         plotVolModel(fl.vol_garch, ThemePalette::Cobalt, fl.active_vol_model == 1 ? lw * 1.2f : lw * 0.7f);
         plotVolModel(fl.vol_gjr, ThemePalette::CoralRose, fl.active_vol_model == 2 ? lw * 1.2f : lw * 0.7f);
 
-        if (H > 0) {
+        if (H > 0 && n > 0) {
             std::vector<double> fx(H + 1), fy(H + 1);
             fx[0] = static_cast<double>(n - 1);
             fy[0] = active_v.cond_ann_vol.back() * 100.0;
@@ -486,9 +733,9 @@ void drawVolatilityTab(const AppState& state) {
     if (side_by_side) ImGui::SameLine(0.0f, gap);
 
     // Subplot 2: Forward Volatility Cone (Forecast Term Structure vs Realized Quantiles)
-    if (ImPlot::BeginPlot("Forward Volatility Cone (Realized P10-P90 vs Forecast)",
+    if (beginInteractivePlot("Forward Volatility Cone (Realized P10-P90 vs Forecast)",
                           ImVec2(right_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Horizon (Periods)", "Ann. Vol (%)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Horizon (Periods)", "Ann. Vol (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (!active_v.cones.empty()) {
             const size_t k = active_v.cones.size();
             std::vector<double> hx(k), fc(k), p10(k), p25(k), p50(k), p75(k), p90(k);
@@ -624,9 +871,10 @@ void drawMonteCarloTab(AppState& state) {
     ImGui::Spacing();
 
     // Subplot 1: Monte Carlo Fan Chart + Sample Trajectories
-    if (ImPlot::BeginPlot("Monte Carlo Scenario Fan Chart (P05 / P25 / P50 / P75 / P95)",
+    if (beginInteractivePlot("Monte Carlo Scenario Fan Chart (P05 / P25 / P50 / P75 / P95)",
                           ImVec2(left_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Horizon Step", "Simulated Level", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Horizon Step", "Simulated Level", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        ImPlot::SetupAxisFormat(ImAxis_Y1, formatAxisCompact);
         const size_t k = mc.p50.size();
         std::vector<double> hx(k);
         for (size_t i = 0; i < k; ++i) hx[i] = static_cast<double>(i);
@@ -672,9 +920,10 @@ void drawMonteCarloTab(AppState& state) {
     if (side_by_side) ImGui::SameLine(0.0f, gap);
 
     // Subplot 2: Terminal Distribution Histogram
-    if (ImPlot::BeginPlot("Terminal Value Distribution (Horizon End)",
+    if (beginInteractivePlot("Terminal Value Distribution (Horizon End)",
                           ImVec2(right_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Terminal Level", "Density", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Terminal Level", "Density", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        ImPlot::SetupAxisFormat(ImAxis_X1, formatAxisCompact);
         if (!mc.terminal_bin_centers.empty()) {
             ImPlotSpec bs;
             bs.FillColor = ThemePalette::MintTeal;
@@ -693,8 +942,9 @@ void drawMonteCarloTab(AppState& state) {
 } // namespace
 
 void drawForecastLabCenterWorkspace(AppState& state, float x, float y, float width, float height) {
-    // Auto-initialize Forecast Lab on first visit or when dataset changed
-    if (state.forecast.fitted_pipeline_gen != state.pipeline_generation &&
+    // Auto-initialize Forecast Lab on first visit or when dataset / target series changed
+    if ((state.forecast.attempted_pipeline_gen != state.pipeline_generation ||
+         state.forecast.attempted_series_name != state.selected_series_name) &&
         !state.working_table.empty() && !state.worker.status().busy) {
         state.runForecastAutoFitAsync();
     }
@@ -731,7 +981,7 @@ void drawForecastLabCenterWorkspace(AppState& state, float x, float y, float wid
         const std::string k2_val = (fc.converged && !fc.point_forecast.empty())
                                        ? fmtCompact(fc.point_forecast.back())
                                        : "-";
-        const std::string k2_sub = (fc.converged && !fc.lower_95.empty())
+        const std::string k2_sub = (fc.converged && !fc.lower_95.empty() && !fc.upper_95.empty())
                                        ? ("95%: [" + fmtCompact(fc.lower_95.back()) + ", " + fmtCompact(fc.upper_95.back()) + "]")
                                        : ("H = " + std::to_string(fl.horizon));
 
@@ -746,16 +996,34 @@ void drawForecastLabCenterWorkspace(AppState& state, float x, float y, float wid
             k3_sub = "In-Sample Residual SD";
         }
 
-        const std::string k4_val = ec.adf_const.ok ? ("ADF p=" + fmtNum(ec.adf_const.p_value, 3)) : "-";
+        std::string k4_val = "-";
+        if (ec.adf_const.ok && ec.kpss_level.ok) {
+            k4_val = "ADF " + fmtAdfPvalCompact(ec.adf_const.p_value) + " | KPSS " + fmtKpssPvalCompact(ec.kpss_level.p_value);
+        } else if (ec.adf_const.ok) {
+            k4_val = "ADF p " + fmtAdfPval(ec.adf_const.p_value);
+        } else if (ec.kpss_level.ok) {
+            k4_val = "KPSS p " + fmtKpssPval(ec.kpss_level.p_value);
+        }
         const std::string k4_sub = ec.stationarity_verdict;
         const ImVec4 k4_col = (ec.adf_const.ok && ec.adf_const.stationary_5pct && ec.kpss_level.stationary_5pct)
                                   ? ThemePalette::MintTeal
                                   : ThemePalette::Amber;
 
-        const auto& v_ref = fl.vol_gjr.converged ? fl.vol_gjr : (fl.vol_garch.converged ? fl.vol_garch : fl.vol_ewma);
-        const std::string k5_val = v_ref.converged ? (fmtNum(v_ref.forecast_ann_vol.front() * 100.0, 1) + "%") : "-";
-        const std::string k5_sub = v_ref.converged
-                                       ? (v_ref.model_name + " | p=" + fmtNum(v_ref.persistence, 2))
+        const quant::VolatilityModelResult* v_sel = &fl.vol_ewma;
+        if (fl.active_vol_model == 1) v_sel = &fl.vol_garch;
+        else if (fl.active_vol_model == 2) v_sel = &fl.vol_gjr;
+        bool vol_fallback = false;
+        if (!v_sel->converged) {
+            if (fl.vol_gjr.converged) { v_sel = &fl.vol_gjr; vol_fallback = true; }
+            else if (fl.vol_garch.converged) { v_sel = &fl.vol_garch; vol_fallback = true; }
+            else if (fl.vol_ewma.converged) { v_sel = &fl.vol_ewma; vol_fallback = true; }
+        }
+        const std::string k5_val = (v_sel->converged && !v_sel->forecast_ann_vol.empty())
+                                       ? (fmtNum(v_sel->forecast_ann_vol.front() * 100.0, 1) + "%")
+                                       : "-";
+        const std::string k5_sub = v_sel->converged
+                                       ? (v_sel->model_name + (vol_fallback ? " (auto)" : "") +
+                                          " | p=" + fmtNum(v_sel->persistence, 2))
                                        : "GARCH / EWMA Vol";
 
         drawKpiCard("##fl_kpi1", "ACTIVE FORECASTER", k1_val, k1_sub, ThemePalette::Cobalt, card_w, kKpiH);
@@ -870,7 +1138,7 @@ void drawForecastLabRightPanel(AppState& state, float x, float y, float width, f
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.157f, 0.278f, 0.490f, 1.00f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.200f, 0.345f, 0.600f, 1.00f));
         ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Cobalt);
-        if (ImGui::Button("Auto-Fit Active", ImVec2(-1.0f, dp(30.0f)))) {
+        if (ImGui::Button("Run Active Model", ImVec2(-1.0f, dp(30.0f)))) {
             state.runForecastAutoFitAsync();
         }
         ImGui::PopStyleColor(3);
@@ -915,7 +1183,9 @@ void drawForecastLabRightPanel(AppState& state, float x, float y, float width, f
         }
 
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderInt("##Horizon", &fl.horizon, 4, 120, "Horizon = %d steps");
+        if (ImGui::SliderInt("##Horizon", &fl.horizon, 4, 120, "Horizon = %d steps")) {
+            fl.leaderboard = quant::LeaderboardReport{};
+        }
         ImGui::Checkbox("Auto Seasonal Period", &fl.auto_seasonal_period);
         if (!fl.auto_seasonal_period) {
             ImGui::SetNextItemWidth(-1.0f);
@@ -977,67 +1247,116 @@ void drawForecastLabRightPanel(AppState& state, float x, float y, float width, f
             ImGui::Checkbox("Auto-Difference", &fl.gbdt_cfg.use_differencing);
         }
 
-        // Walk-Forward CV Settings
+        // Context-aware collapsible sections (auto-expand the section matching the active center sub-tab)
+        static int prev_subtab = -1;
+        const bool subtab_changed = (fl.active_subtab != prev_subtab);
+        prev_subtab = fl.active_subtab;
+
         ImGui::Spacing();
-        drawSectionHeader("WALK-FORWARD CV");
-        ImGui::SliderInt("CV Folds", &fl.cv_folds, 1, 5);
-        ImGui::SliderInt("CV Horizon", &fl.cv_horizon, 3, 24);
+        if (subtab_changed) {
+            ImGui::SetNextItemOpen(fl.active_subtab == 1, ImGuiCond_Always);
+        }
+        if (ImGui::CollapsingHeader("Walk-Forward CV", ImGuiTreeNodeFlags_None)) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
+            ImGui::TextUnformatted("CV Folds");
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
 
-        // Volatility Controls
+            const float btn_h = ImGui::GetFrameHeight();
+            const float step_w = dp(24.0f);
+            if (ImGui::Button("-##CvFoldsDec", ImVec2(step_w, btn_h))) {
+                fl.cv_folds = std::max(1, fl.cv_folds - 1);
+            }
+            ImGui::SameLine(0.0f, dp(4.0f));
+            if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+            ImGui::Text("%2d", fl.cv_folds);
+            if (appFonts().mono_regular) ImGui::PopFont();
+            ImGui::SameLine(0.0f, dp(4.0f));
+            if (ImGui::Button("+##CvFoldsInc", ImVec2(step_w, btn_h))) {
+                fl.cv_folds = std::min(10, fl.cv_folds + 1);
+            }
+
+            static constexpr int kFoldPresets[] = {3, 5, 10};
+            for (int p : kFoldPresets) {
+                ImGui::SameLine(0.0f, dp(4.0f));
+                const bool active = (fl.cv_folds == p);
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.157f, 0.255f, 0.431f, 1.00f));
+                    ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Cobalt);
+                }
+                char plbl[16];
+                std::snprintf(plbl, sizeof(plbl), "%d##CvP%d", p, p);
+                if (ImGui::Button(plbl, ImVec2(dp(28.0f), btn_h))) {
+                    fl.cv_folds = p;
+                }
+                if (active) ImGui::PopStyleColor(2);
+            }
+
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderInt("##CvHorizon", &fl.cv_horizon, 3, 24, "CV Horizon = %d steps");
+        }
+
         ImGui::Spacing();
-        drawSectionHeader("VOLATILITY ENGINE");
-        static const char* kVolModels[] = {"EWMA (RiskMetrics)", "GARCH(1,1)", "GJR-GARCH(1,1)"};
-        ImGui::SetNextItemWidth(-1.0f);
-        ImGui::Combo("##VolMod", &fl.active_vol_model, kVolModels, 3);
-        float lam = static_cast<float>(fl.ewma_lambda);
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::SliderFloat("##EwmaLam", &lam, 0.80f, 0.99f, "EWMA lambda = %.2f")) {
-            fl.ewma_lambda = lam;
+        if (subtab_changed) {
+            ImGui::SetNextItemOpen(fl.active_subtab == 3, ImGuiCond_Always);
         }
-        if (ImGui::Button("Refit Volatility Suite", ImVec2(-1.0f, 0.0f))) {
-            fl.active_subtab = 3;
-            state.runVolatilitySuiteAsync();
+        if (ImGui::CollapsingHeader("Volatility Engine", ImGuiTreeNodeFlags_None)) {
+            static const char* kVolModels[] = {"EWMA (RiskMetrics)", "GARCH(1,1)", "GJR-GARCH(1,1)"};
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::Combo("##VolMod", &fl.active_vol_model, kVolModels, 3);
+            float lam = static_cast<float>(fl.ewma_lambda);
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderFloat("##EwmaLam", &lam, 0.80f, 0.99f, "EWMA lambda = %.2f")) {
+                fl.ewma_lambda = lam;
+            }
+            if (ImGui::Button("Refit Volatility Suite", ImVec2(-1.0f, 0.0f))) {
+                fl.active_subtab = 3;
+                state.runVolatilitySuiteAsync();
+            }
         }
 
-        // Monte Carlo & What-If Stress Simulator Controls
         ImGui::Spacing();
-        drawSectionHeader("MONTE CARLO & WHAT-IF SHOCKS");
-        static const char* kMcProcs[] = {
-            "Geometric Brownian Motion",
-            "Merton Jump-Diffusion",
-            "Student-t Fat-Tails",
-            "Stationary Block Bootstrap"
-        };
-        int proc_i = static_cast<int>(fl.mc_cfg.process);
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::Combo("##McProc", &proc_i, kMcProcs, 4)) {
-            fl.mc_cfg.process = static_cast<quant::MonteCarloProcess>(proc_i);
+        if (subtab_changed) {
+            ImGui::SetNextItemOpen(fl.active_subtab == 4, ImGuiCond_Always);
         }
-        ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderInt("##McPaths", &fl.mc_cfg.num_paths, 1000, 20000, "%d paths");
+        if (ImGui::CollapsingHeader("Monte Carlo & What-If Shocks", ImGuiTreeNodeFlags_None)) {
+            static const char* kMcProcs[] = {
+                "Geometric Brownian Motion",
+                "Merton Jump-Diffusion",
+                "Student-t Fat-Tails",
+                "Stationary Block Bootstrap"
+            };
+            int proc_i = static_cast<int>(fl.mc_cfg.process);
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::Combo("##McProc", &proc_i, kMcProcs, 4)) {
+                fl.mc_cfg.process = static_cast<quant::MonteCarloProcess>(proc_i);
+            }
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderInt("##McPaths", &fl.mc_cfg.num_paths, 1000, 20000, "%d paths");
 
-        float rate_bps = static_cast<float>(fl.mc_cfg.drift_shock_annual * 100.0);
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::SliderFloat("##DriftShock", &rate_bps, -25.0f, 25.0f, "Rate/Drift Shock: %+.1f%%/yr")) {
-            fl.mc_cfg.drift_shock_annual = rate_bps * 0.01;
-        }
+            float rate_bps = static_cast<float>(fl.mc_cfg.drift_shock_annual * 100.0);
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderFloat("##DriftShock", &rate_bps, -25.0f, 25.0f, "Rate/Drift Shock: %+.1f%%/yr")) {
+                fl.mc_cfg.drift_shock_annual = rate_bps * 0.01;
+            }
 
-        float vmult = static_cast<float>(fl.mc_cfg.vol_multiplier);
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::SliderFloat("##VolMult", &vmult, 0.50f, 3.00f, "Vol Multiplier: %.2fx")) {
-            fl.mc_cfg.vol_multiplier = vmult;
-        }
+            float vmult = static_cast<float>(fl.mc_cfg.vol_multiplier);
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderFloat("##VolMult", &vmult, 0.50f, 3.00f, "Vol Multiplier: %.2fx")) {
+                fl.mc_cfg.vol_multiplier = vmult;
+            }
 
-        float lshock = static_cast<float>(fl.mc_cfg.level_shock_pct * 100.0);
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::SliderFloat("##LvlShock", &lshock, -50.0f, 50.0f, "Rev/Price Shock: %+.0f%%")) {
-            fl.mc_cfg.level_shock_pct = lshock * 0.01;
-        }
-        ImGui::Checkbox("Show Sample Paths", &fl.show_mc_sample_paths);
+            float lshock = static_cast<float>(fl.mc_cfg.level_shock_pct * 100.0);
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderFloat("##LvlShock", &lshock, -50.0f, 50.0f, "Rev/Price Shock: %+.0f%%")) {
+                fl.mc_cfg.level_shock_pct = lshock * 0.01;
+            }
+            ImGui::Checkbox("Show Sample Paths", &fl.show_mc_sample_paths);
 
-        if (ImGui::Button("Run Stress Simulation", ImVec2(-1.0f, dp(28.0f)))) {
-            fl.active_subtab = 4;
-            state.runMonteCarloAsync();
+            if (ImGui::Button("Run Stress Simulation", ImVec2(-1.0f, dp(28.0f)))) {
+                fl.active_subtab = 4;
+                state.runMonteCarloAsync();
+            }
         }
 
         // Active Model Diagnostics Footer
@@ -1052,9 +1371,9 @@ void drawForecastLabRightPanel(AppState& state, float x, float y, float width, f
                 drawDiagRow("BIC", fmtNum(fl.active_forecast.bic, 2));
                 drawDiagRow("Log-Likelihood", fmtNum(fl.active_forecast.log_likelihood, 2));
                 drawDiagRow("Residual Sigma", fmtNum(std::sqrt(std::max(0.0, fl.active_forecast.sigma2)), 4));
-                drawDiagRow("ADF p-Value", fmtNum(fl.econ.adf_const.p_value, 4));
-                drawDiagRow("KPSS p-Value", fmtNum(fl.econ.kpss_level.p_value, 4));
-                drawDiagRow("ARCH-LM p-Val", fmtNum(fl.econ.arch_lm.p_value, 4));
+                drawDiagRow("ADF p-Value", fl.econ.adf_const.ok ? fmtAdfPval(fl.econ.adf_const.p_value) : "N/A");
+                drawDiagRow("KPSS p-Value", fl.econ.kpss_level.ok ? fmtKpssPval(fl.econ.kpss_level.p_value) : "N/A");
+                drawDiagRow("ARCH-LM p-Val", fl.econ.arch_lm.ok ? fmtNum(fl.econ.arch_lm.p_value, 4) : "N/A");
                 ImGui::EndTable();
             }
         }

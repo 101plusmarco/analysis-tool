@@ -33,6 +33,17 @@ std::string escapeCsvCell(const std::string& s) {
     return out;
 }
 
+std::string escapeMarkdownCell(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c == '|') out += "\\|";
+        else if (c == '\r' || c == '\n') out.push_back(' ');
+        else out.push_back(c);
+    }
+    return out;
+}
+
 std::string escapeHtml(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -99,14 +110,19 @@ bool exportTableToCsv(const DataTable& table,
                     std::snprintf(buf, sizeof(buf), "%.10g", col.numeric_values[r]);
                     ofs << buf;
                 } else if (col.type == ColumnType::Date && std::isfinite(col.numeric_values[r])) {
-                    ofs << formatUtcDate(col.numeric_values[r]);
+                    ofs << formatUtcDateTime(col.numeric_values[r]);
                 } else {
                     ofs << escapeCsvCell(col.raw_values[r]);
                 }
             }
             ofs << "\n";
         }
-        return ofs.good();
+        ofs.flush();
+        if (!ofs) {
+            error_out = "I/O error while writing CSV file: " + filepath;
+            return false;
+        }
+        return true;
     } catch (const std::exception& ex) {
         error_out = std::string("CSV export failed: ") + ex.what();
         return false;
@@ -200,7 +216,7 @@ bool exportReportToXlsx(const DataTable& table,
                 if (col.type == ColumnType::Numeric && std::isfinite(col.numeric_values[row])) {
                     ws_data.cell(xl_row, xl_col).value() = col.numeric_values[row];
                 } else if (col.type == ColumnType::Date && std::isfinite(col.numeric_values[row])) {
-                    ws_data.cell(xl_row, xl_col).value() = formatUtcDate(col.numeric_values[row]);
+                    ws_data.cell(xl_row, xl_col).value() = formatUtcDateTime(col.numeric_values[row]);
                 } else if (!col.raw_values[row].empty()) {
                     ws_data.cell(xl_row, xl_col).value() = col.raw_values[row];
                 }
@@ -244,7 +260,7 @@ bool exportTearsheetToMarkdown(const DataTable& table,
         ofs << "| Column | Valid N | Mean | Median | Std Dev | Skew | Ex. Kurt | JB Stat | JB p-Val | Student-t df | IQR Outliers |\n";
         ofs << "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n";
         for (const auto& st : health.numeric_stats) {
-            ofs << "| " << st.column_name
+            ofs << "| " << escapeMarkdownCell(st.column_name)
                 << " | " << st.valid_count
                 << " | " << fmtVal(st.mean)
                 << " | " << fmtVal(st.median)
@@ -261,7 +277,7 @@ bool exportTearsheetToMarkdown(const DataTable& table,
         ofs << "| Column | Min | P05 | P25 | P50 | P75 | P95 | Max |\n";
         ofs << "|---|---:|---:|---:|---:|---:|---:|---:|\n";
         for (const auto& st : health.numeric_stats) {
-            ofs << "| " << st.column_name
+            ofs << "| " << escapeMarkdownCell(st.column_name)
                 << " | " << fmtVal(st.min_val)
                 << " | " << fmtVal(st.quantiles.p05)
                 << " | " << fmtVal(st.quantiles.p25)
@@ -271,7 +287,12 @@ bool exportTearsheetToMarkdown(const DataTable& table,
                 << " | " << fmtVal(st.max_val) << " |\n";
         }
 
-        return ofs.good();
+        ofs.flush();
+        if (!ofs) {
+            error_out = "I/O error while writing Markdown tearsheet: " + filepath;
+            return false;
+        }
+        return true;
     } catch (const std::exception& ex) {
         error_out = std::string("Markdown export failed: ") + ex.what();
         return false;
@@ -353,7 +374,12 @@ bool exportTearsheetToHtml(const DataTable& table,
                 << "<td>" << st.outlier_count_iqr << "</td></tr>\n";
         }
         ofs << "</tbody></table>\n</body></html>\n";
-        return ofs.good();
+        ofs.flush();
+        if (!ofs) {
+            error_out = "I/O error while writing HTML tearsheet: " + filepath;
+            return false;
+        }
+        return true;
     } catch (const std::exception& ex) {
         error_out = std::string("HTML export failed: ") + ex.what();
         return false;

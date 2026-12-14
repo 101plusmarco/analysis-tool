@@ -172,10 +172,11 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                 const std::string ts_title = state.overlay_features_normalized
                                                  ? (y_col.name + " & Features (Indexed = 100)")
                                                  : (y_col.name + "  [" + data::seriesTransformLabel(state.pipeline_cfg.series_transform) + "]");
-                if (ImPlot::BeginPlot(ts_title.c_str(), ImVec2(ts_w, ts_h), ImPlotFlags_Crosshairs)) {
+                if (beginInteractivePlot(ts_title.c_str(), ImVec2(ts_w, ts_h), ImPlotFlags_Crosshairs)) {
                     ImPlot::SetupAxes(has_date ? "Date" : "Index",
                                       state.overlay_features_normalized ? "Indexed (Base 100)" : y_col.name.c_str(),
-                                      ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                                      ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+                    ImPlot::SetupAxisFormat(ImAxis_Y1, formatAxisCompact);
                     if (has_date) {
                         ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
                     }
@@ -240,8 +241,8 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                 }
 
                 // Subplot 2: Empirical Distribution + Normal & Student-t Overlay
-                if (ImPlot::BeginPlot("Empirical Density & Parametric Fit", ImVec2(dist_w, dist_h), ImPlotFlags_Crosshairs)) {
-                    ImPlot::SetupAxes("Value", "Density", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                if (beginInteractivePlot("Empirical Density & Parametric Fit", ImVec2(dist_w, dist_h), ImPlotFlags_Crosshairs)) {
+                    ImPlot::SetupAxes("Value", "Density", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
                     if (stats && !stats->distribution.bin_centers.empty()) {
                         const auto& dist = stats->distribution;
                         ImPlotSpec bar_spec;
@@ -307,21 +308,28 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
             ImGui::InputTextWithHint("##GridSearch", "Filter rows (date or text)...",
                                      state.table_search_buf, sizeof(state.table_search_buf));
 
-            // Build filtered index list only when search is non-empty
+            // Cache filtered row indices so search does not re-scan every cell at 60 FPS
+            static uint64_t cached_gen = 0;
+            static std::string cached_filter;
+            static std::vector<size_t> visible_rows;
             const std::string filter_lower = data::toLowerAscii(state.table_search_buf);
-            std::vector<size_t> visible_rows;
             const size_t total_rows = table.rowCount();
-            if (!filter_lower.empty()) {
-                visible_rows.reserve(total_rows);
-                for (size_t r = 0; r < total_rows; ++r) {
-                    bool match = false;
-                    for (const auto& col : table.columns) {
-                        if (data::toLowerAscii(col.raw_values[r]).find(filter_lower) != std::string::npos) {
-                            match = true;
-                            break;
+            if (cached_gen != state.pipeline_generation || cached_filter != filter_lower) {
+                cached_gen = state.pipeline_generation;
+                cached_filter = filter_lower;
+                visible_rows.clear();
+                if (!filter_lower.empty()) {
+                    visible_rows.reserve(total_rows);
+                    for (size_t r = 0; r < total_rows; ++r) {
+                        bool match = false;
+                        for (const auto& col : table.columns) {
+                            if (data::toLowerAscii(col.raw_values[r]).find(filter_lower) != std::string::npos) {
+                                match = true;
+                                break;
+                            }
                         }
+                        if (match) visible_rows.push_back(r);
                     }
-                    if (match) visible_rows.push_back(r);
                 }
             }
 
@@ -449,12 +457,15 @@ void drawDataEtlRightPanel(AppState& state, float x, float y, float width, float
                     const auto& name = state.working_table.columns[static_cast<size_t>(idx)].name;
                     if (ImGui::Selectable(name.c_str(), name == state.selected_series_name)) {
                         state.selected_series_name = name;
+                        notifyPlotsDataChanged();
                     }
                 }
                 ImGui::EndCombo();
             }
         }
-        ImGui::Checkbox("Overlay Feature Series (Base 100)", &state.overlay_features_normalized);
+        if (ImGui::Checkbox("Overlay Feature Series (Base 100)", &state.overlay_features_normalized)) {
+            notifyPlotsDataChanged();
+        }
         ImGui::Checkbox("Fitted Normal PDF Overlay", &state.show_normal_overlay);
         ImGui::Checkbox("Fitted Student-t MLE Overlay", &state.show_student_t_overlay);
 

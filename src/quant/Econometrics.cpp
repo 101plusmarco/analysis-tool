@@ -82,6 +82,9 @@ double approxKpssPValue(double stat, bool trend_stationary) {
 std::vector<double> computeAcf(const std::vector<double>& y, int max_lag) {
     const size_t n = y.size();
     if (n < 3) return {};
+    for (double v : y) {
+        if (!std::isfinite(v)) return {};
+    }
     const int L = std::clamp(max_lag, 1, static_cast<int>(n) - 1);
 
     double mean = 0.0;
@@ -155,9 +158,10 @@ AdfTestResult runAdfTest(const std::vector<double>& y, bool include_trend, int m
         dy[i] = y[i + 1] - y[i];
     }
 
+    const int max_feasible = std::max(0, static_cast<int>(n / 3) - 3);
     int auto_max_lag = static_cast<int>(std::floor(12.0 * std::pow(static_cast<double>(n) / 100.0, 0.25)));
-    auto_max_lag = std::clamp(auto_max_lag, 0, static_cast<int>(n / 3) - 3);
-    const int p_max = (max_lag >= 0) ? std::min(max_lag, auto_max_lag) : auto_max_lag;
+    auto_max_lag = std::clamp(auto_max_lag, 0, max_feasible);
+    const int p_max = (max_lag >= 0) ? std::clamp(max_lag, 0, max_feasible) : auto_max_lag;
 
     double best_aic = std::numeric_limits<double>::infinity();
     int best_lag = 0;
@@ -222,6 +226,9 @@ KpssTestResult runKpssTest(const std::vector<double>& y, bool trend_stationary, 
     res.trend_stationary = trend_stationary;
     const size_t n = y.size();
     if (n < 10) return res;
+    for (double v : y) {
+        if (!std::isfinite(v)) return res;
+    }
 
     if (trend_stationary) {
         res.crit_10pct = 0.119;
@@ -277,6 +284,7 @@ KpssTestResult runKpssTest(const std::vector<double>& y, bool trend_stationary, 
         s2_lr += 2.0 * w * (gamma_l / nd);
     }
 
+    if (!std::isfinite(s2_lr)) return res;
     if (s2_lr <= 1e-24) {
         res.statistic = 0.0;
         res.p_value = 0.50;
@@ -286,6 +294,7 @@ KpssTestResult runKpssTest(const std::vector<double>& y, bool trend_stationary, 
     }
 
     res.statistic = s2_sum / (nd * nd * s2_lr);
+    if (!std::isfinite(res.statistic)) return res;
     res.p_value = approxKpssPValue(res.statistic, trend_stationary);
     res.stationary_5pct = (res.statistic < res.crit_5pct);
     res.ok = true;
@@ -296,6 +305,9 @@ LjungBoxResult runLjungBoxTest(const std::vector<double>& residuals, int lags, i
     LjungBoxResult res;
     const size_t n = residuals.size();
     if (n < 8) return res;
+    for (double v : residuals) {
+        if (!std::isfinite(v)) return res;
+    }
 
     const int m = std::clamp(lags, 1, static_cast<int>(n / 3));
     const auto acf = computeAcf(residuals, m);
@@ -412,10 +424,11 @@ EconometricDiagnosticsReport computeEconometricDiagnostics(const std::vector<dou
     if (rep.adf_const.ok && rep.kpss_level.ok) {
         if (rep.adf_const.stationary_5pct && rep.kpss_level.stationary_5pct) {
             rep.stationarity_verdict = "Stationary (I(0))";
+        } else if (rep.adf_trend.ok && rep.kpss_trend.ok &&
+                   rep.adf_trend.stationary_5pct && rep.kpss_trend.stationary_5pct) {
+            rep.stationarity_verdict = "Trend-Stationary";
         } else if (!rep.adf_const.stationary_5pct && !rep.kpss_level.stationary_5pct) {
             rep.stationarity_verdict = "Non-Stationary (Unit Root)";
-        } else if (rep.adf_trend.stationary_5pct && rep.kpss_trend.stationary_5pct) {
-            rep.stationarity_verdict = "Trend-Stationary";
         } else {
             rep.stationarity_verdict = "Difference-Stationary / Mixed";
         }

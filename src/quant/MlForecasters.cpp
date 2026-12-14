@@ -62,17 +62,24 @@ std::vector<double> buildLagFeatureRow(const std::vector<double>& history,
     // 3. Momentum (lag1 - lag2)
     f.push_back((t >= 2) ? (history[t - 1] - history[t - 2]) : 0.0);
 
-    // 4. Calendar cyclical features (month of year & day of week)
-    if (has_calendar && std::isfinite(timestamp)) {
-        const int64_t days = static_cast<int64_t>(std::floor(timestamp / 86400.0));
-        int y = 1970;
-        unsigned m = 1, d = 1;
-        data::civilFromDays(days, y, m, d);
-        const int dow = static_cast<int>(((days + 4) % 7 + 7) % 7);
-        f.push_back(std::sin(2.0 * kPi * static_cast<double>(m) / 12.0));
-        f.push_back(std::cos(2.0 * kPi * static_cast<double>(m) / 12.0));
-        f.push_back(std::sin(2.0 * kPi * static_cast<double>(dow) / 7.0));
-        f.push_back(std::cos(2.0 * kPi * static_cast<double>(dow) / 7.0));
+    // 4. Calendar cyclical features (always fixed width of 4 slots when has_calendar is enabled)
+    if (has_calendar) {
+        if (std::isfinite(timestamp) && timestamp >= -6.2e10 && timestamp <= 2.5e11) {
+            const int64_t days = static_cast<int64_t>(std::floor(timestamp / 86400.0));
+            int y = 1970;
+            unsigned m = 1, d = 1;
+            data::civilFromDays(days, y, m, d);
+            const int dow = static_cast<int>(((days + 4) % 7 + 7) % 7);
+            f.push_back(std::sin(2.0 * kPi * static_cast<double>(m) / 12.0));
+            f.push_back(std::cos(2.0 * kPi * static_cast<double>(m) / 12.0));
+            f.push_back(std::sin(2.0 * kPi * static_cast<double>(dow) / 7.0));
+            f.push_back(std::cos(2.0 * kPi * static_cast<double>(dow) / 7.0));
+        } else {
+            f.push_back(0.0);
+            f.push_back(0.0);
+            f.push_back(0.0);
+            f.push_back(0.0);
+        }
     }
 
     // 5. Exogenous features
@@ -197,6 +204,10 @@ ForecastResult fitRegularizedLinear(const std::vector<double>& y,
                                     const std::vector<std::vector<double>>& exog_future) {
     ForecastResult res;
     res.kind = ForecastModelKind::RegularizedLinear;
+    if (!std::isfinite(cfg.l1_ratio) || !std::isfinite(cfg.alpha)) {
+        res.error = "Invalid non-finite Elastic Net configuration.";
+        return res;
+    }
     const double l1_ratio = std::clamp(cfg.l1_ratio, 0.0, 1.0);
     if (l1_ratio <= 1e-6) res.model_name = "Lagged Ridge";
     else if (l1_ratio >= 1.0 - 1e-6) res.model_name = "Lagged Lasso";
@@ -207,6 +218,12 @@ ForecastResult fitRegularizedLinear(const std::vector<double>& y,
     if (n < static_cast<size_t>(L + 10) || horizon < 1) {
         res.error = "Insufficient observations for lagged regularized regression.";
         return res;
+    }
+    for (double v : y) {
+        if (!std::isfinite(v)) {
+            res.error = "Input series contains non-finite values.";
+            return res;
+        }
     }
 
     // Decide differencing if enabled and series appears non-stationary
@@ -225,10 +242,28 @@ ForecastResult fitRegularizedLinear(const std::vector<double>& y,
     const size_t ns = series.size();
     const bool has_cal = (timestamps.size() == n);
     const double dt_sec = has_cal ? inferStepSeconds(timestamps) : 86400.0;
-    const bool use_exog = !exog_train.empty() && exog_train[0].size() == n;
+    bool use_exog = !exog_train.empty();
+    if (use_exog) {
+        for (const auto& col : exog_train) {
+            if (col.size() != n || !std::all_of(col.begin(), col.end(), [](double v) { return std::isfinite(v); })) {
+                use_exog = false;
+                break;
+            }
+        }
+    }
     const size_t n_exog = use_exog ? exog_train.size() : 0;
+    bool fut_valid = use_exog && (exog_future.size() == n_exog);
+    if (fut_valid) {
+        for (const auto& col : exog_future) {
+            if (col.size() != static_cast<size_t>(horizon) ||
+                !std::all_of(col.begin(), col.end(), [](double v) { return std::isfinite(v); })) {
+                fut_valid = false;
+                break;
+            }
+        }
+    }
     const auto exog_fut = use_exog
-                              ? ((exog_future.size() == n_exog && exog_future[0].size() == static_cast<size_t>(horizon))
+                              ? (fut_valid
                                      ? exog_future
                                      : extrapolateExogenousFeatures(exog_train, horizon))
                               : std::vector<std::vector<double>>{};
@@ -276,9 +311,9 @@ ForecastResult fitRegularizedLinear(const std::vector<double>& y,
     const double y_mean = yt.mean();
     const Eigen::VectorXd yc = yt.array() - y_mean;
     const double y_scale = std::max(std::sqrt(yc.squaredNorm() / static_cast<double>(m_rows)), 1e-9);
-    const double alpha = std::max(1e-6, cfg.alpha) * y_scale;
-    const double lam1 = alpha * l1_ratio;
-    const double lam2 = alpha * (1.0 - l1_ratio);
+    const double base_alpha = std::max(1e-6, cfg.alpha);
+    const double lam1 = base_alpha * y_scale * l1_ratio;
+    const double lam2 = base_alpha * (1.0 - l1_ratio);
 
     Eigen::VectorXd w = Eigen::VectorXd::Zero(static_cast<Eigen::Index>(p_feat));
     if (lam1 <= 1e-12) {
@@ -372,7 +407,7 @@ ForecastResult fitRegularizedLinear(const std::vector<double>& y,
     res.aic = 2.0 * static_cast<double>(nnz + 2) - 2.0 * res.log_likelihood;
     res.bic = std::log(static_cast<double>(m_rows)) * static_cast<double>(nnz + 2) - 2.0 * res.log_likelihood;
     res.sigma2 = sigma2;
-    res.converged = true;
+    res.converged = w.allFinite() && std::isfinite(sigma2);
 
     char buf[160];
     std::snprintf(buf, sizeof(buf), "%s | lags=%d l1=%.2f alpha=%.3f nnz=%d/%zu %s",
@@ -393,9 +428,16 @@ ForecastResult fitNativeGbdt(const std::vector<double>& y,
 
     const size_t n = y.size();
     const int L = std::clamp(cfg.num_lags, 2, static_cast<int>(std::max<size_t>(2, n / 4)));
-    if (n < static_cast<size_t>(L + 14) || horizon < 1) {
-        res.error = "Need at least 20 observations for Native GBDT.";
+    if (n < static_cast<size_t>(L + 14) || horizon < 1 ||
+        !std::isfinite(cfg.learning_rate) || !std::isfinite(cfg.reg_lambda)) {
+        res.error = "Need at least 20 observations and finite hyperparameters for Native GBDT.";
         return res;
+    }
+    for (double v : y) {
+        if (!std::isfinite(v)) {
+            res.error = "Native GBDT input contains non-finite values.";
+            return res;
+        }
     }
 
     bool do_diff = cfg.use_differencing;
@@ -413,10 +455,28 @@ ForecastResult fitNativeGbdt(const std::vector<double>& y,
     const size_t ns = series.size();
     const bool has_cal = (timestamps.size() == n);
     const double dt_sec = has_cal ? inferStepSeconds(timestamps) : 86400.0;
-    const bool use_exog = !exog_train.empty() && exog_train[0].size() == n;
+    bool use_exog = !exog_train.empty();
+    if (use_exog) {
+        for (const auto& col : exog_train) {
+            if (col.size() != n || !std::all_of(col.begin(), col.end(), [](double v) { return std::isfinite(v); })) {
+                use_exog = false;
+                break;
+            }
+        }
+    }
     const size_t n_exog = use_exog ? exog_train.size() : 0;
+    bool fut_valid = use_exog && (exog_future.size() == n_exog);
+    if (fut_valid) {
+        for (const auto& col : exog_future) {
+            if (col.size() != static_cast<size_t>(horizon) ||
+                !std::all_of(col.begin(), col.end(), [](double v) { return std::isfinite(v); })) {
+                fut_valid = false;
+                break;
+            }
+        }
+    }
     const auto exog_fut = use_exog
-                              ? ((exog_future.size() == n_exog && exog_future[0].size() == static_cast<size_t>(horizon))
+                              ? (fut_valid
                                      ? exog_future
                                      : extrapolateExogenousFeatures(exog_train, horizon))
                               : std::vector<std::vector<double>>{};
@@ -526,7 +586,7 @@ ForecastResult fitNativeGbdt(const std::vector<double>& y,
     res.aic = 2.0 * eff_k - 2.0 * res.log_likelihood;
     res.bic = std::log(static_cast<double>(m_rows)) * eff_k - 2.0 * res.log_likelihood;
     res.sigma2 = sigma2;
-    res.converged = true;
+    res.converged = std::isfinite(sigma2);
 
     char buf[160];
     std::snprintf(buf, sizeof(buf), "GBDT | %d trees, depth=%d, lr=%.2f, lags=%d %s",

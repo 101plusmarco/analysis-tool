@@ -139,8 +139,11 @@ DecompositionResult runStlDecomposition(const std::vector<double>& y, int season
     DecompositionResult res;
     const size_t n = y.size();
     if (n < 8) return res;
+    for (double v : y) {
+        if (!std::isfinite(v)) return res;
+    }
 
-    const int m = (seasonal_period > 1 && n >= static_cast<size_t>(2 * seasonal_period)) ? seasonal_period : 1;
+    const int m = (seasonal_period > 1 && static_cast<size_t>(seasonal_period) <= n / 2) ? seasonal_period : 1;
     res.seasonal_period = m;
     if (m <= 1) {
         return runHodrickPrescottFilter(y, 1600.0);
@@ -189,6 +192,9 @@ SpectralPeriodogramResult computeSpectralPeriodogram(const std::vector<double>& 
     SpectralPeriodogramResult res;
     const size_t n = y.size();
     if (n < 12) return res;
+    for (double v : y) {
+        if (!std::isfinite(v)) return res;
+    }
 
     // Linearly detrend before FFT to remove DC/trend leakage
     double tm = 0.5 * static_cast<double>(n - 1);
@@ -247,9 +253,13 @@ SpectralPeriodogramResult computeSpectralPeriodogram(const std::vector<double>& 
 HmmRegimeResult fitGaussianHmm(const std::vector<double>& returns, int num_states, int max_iter) {
     HmmRegimeResult res;
     const int K = std::clamp(num_states, 2, 3);
+    const int iters = std::max(1, max_iter);
     const size_t T = returns.size();
     res.num_states = K;
     if (T < 24) return res;
+    for (double r : returns) {
+        if (!std::isfinite(r)) return res;
+    }
 
     // Initialize state means & variances from empirical volatility quantiles
     double mean_all = 0.0;
@@ -285,7 +295,7 @@ HmmRegimeResult fitGaussianHmm(const std::vector<double>& returns, int num_state
 
     double prev_ll = -std::numeric_limits<double>::infinity();
     int iter = 0;
-    for (; iter < max_iter; ++iter) {
+    for (; iter < iters; ++iter) {
         // 1. Scaled Forward pass
         double ll = 0.0;
         for (size_t t = 0; t < T; ++t) {
@@ -473,13 +483,20 @@ ChangePointResult detectChangePointsPelt(const std::vector<double>& y, double pe
     ChangePointResult res;
     const size_t n = y.size();
     const size_t min_len = static_cast<size_t>(std::max(4, min_seg_len));
-    if (n < 2 * min_len) return res;
+    if (n < 2 * min_len || !std::isfinite(penalty_scale)) return res;
+    double y_shift = 0.0;
+    for (double v : y) {
+        if (!std::isfinite(v)) return res;
+        y_shift += v;
+    }
+    y_shift /= static_cast<double>(n);
 
-    // Prefix sums for O(1) Gaussian mean+variance segment cost: n_seg * log(sigma^2_seg)
+    // Mean-centered prefix sums avoid catastrophic cancellation on high-level series
     std::vector<double> csum(n + 1, 0.0), csum2(n + 1, 0.0);
     for (size_t i = 0; i < n; ++i) {
-        csum[i + 1] = csum[i] + y[i];
-        csum2[i + 1] = csum2[i] + y[i] * y[i];
+        const double ys = y[i] - y_shift;
+        csum[i + 1] = csum[i] + ys;
+        csum2[i + 1] = csum2[i] + ys * ys;
     }
     const double global_mean = csum[n] / static_cast<double>(n);
     const double global_var = std::max((csum2[n] / static_cast<double>(n)) - global_mean * global_mean, 1e-12);
@@ -509,14 +526,8 @@ ChangePointResult detectChangePointsPelt(const std::vector<double>& y, double pe
 
         double best_cost = std::numeric_limits<double>::infinity();
         size_t best_s = 0;
-        std::vector<size_t> next_candidates;
-        next_candidates.reserve(candidates.size());
-
         for (size_t s : candidates) {
-            if (t - s < min_len) {
-                next_candidates.push_back(s);
-                continue;
-            }
+            if (t - s < min_len) continue;
             const double c_val = F[s] + segCost(s, t) + beta;
             if (c_val < best_cost) {
                 best_cost = c_val;
@@ -526,14 +537,18 @@ ChangePointResult detectChangePointsPelt(const std::vector<double>& y, double pe
         F[t] = best_cost;
         prev_cp[t] = best_s;
 
-        // Exact PELT pruning criterion: prune s if F[s] + C(s, t) > F[t]
-        for (size_t s : candidates) {
-            if (t - s < min_len) continue;
-            if (F[s] + segCost(s, t) <= F[t] + 1e-9) {
-                next_candidates.push_back(s);
+        // Prune against t_ref = t - min_len (once t_ref is an admissible changepoint for all T >= t)
+        if (t >= 2 * min_len) {
+            const size_t t_ref = t - min_len;
+            std::vector<size_t> next_candidates;
+            next_candidates.reserve(candidates.size());
+            for (size_t s : candidates) {
+                if (s >= t_ref || t_ref - s < min_len || F[s] + segCost(s, t_ref) <= F[t_ref] + 1e-9) {
+                    next_candidates.push_back(s);
+                }
             }
+            candidates = std::move(next_candidates);
         }
-        candidates = std::move(next_candidates);
     }
 
     std::vector<size_t> cps;
@@ -551,10 +566,14 @@ ChangePointResult detectChangePointsPelt(const std::vector<double>& y, double pe
 AnomalyResult detectAnomaliesMadCusum(const std::vector<double>& y, double mad_thresh, double cusum_k, double cusum_h) {
     AnomalyResult res;
     const size_t n = y.size();
-    if (n < 8) return res;
+    if (n < 8 || !std::isfinite(mad_thresh) || !std::isfinite(cusum_k) || !std::isfinite(cusum_h)) return res;
+    for (double v : y) {
+        if (!std::isfinite(v)) return res;
+    }
 
     const auto st = computeColumnStats("Series", y);
-    const double mad = std::max(st.mad, st.std_dev * 0.6745);
+    // Preserve robust MAD scale; only fall back to std_dev when MAD collapses to zero
+    const double mad = (st.mad > 1e-12) ? st.mad : (st.std_dev * 0.6745);
     const double sd = std::max(st.std_dev, 1e-12);
 
     res.mad_zscores.resize(n, 0.0);
@@ -622,8 +641,12 @@ TechnicalIndicatorsResult computeTechnicalIndicators(const std::vector<double>& 
             avg_loss = (avg_loss * static_cast<double>(rp - 1) + l) / static_cast<double>(rp);
         }
         if (i >= static_cast<size_t>(rp)) {
-            const double rs = (avg_loss > 1e-12) ? (avg_gain / avg_loss) : 100.0;
-            res.rsi[i] = 100.0 - 100.0 / (1.0 + rs);
+            if (avg_loss <= 1e-12) {
+                res.rsi[i] = (avg_gain <= 1e-12) ? 50.0 : 100.0;
+            } else {
+                const double rs = avg_gain / avg_loss;
+                res.rsi[i] = 100.0 - 100.0 / (1.0 + rs);
+            }
         }
     }
 
@@ -695,7 +718,11 @@ BacktestResult runStrategyBacktest(const std::vector<double>& raw_prices,
     // Generate causal target position at end of bar t (executed on bar t+1!)
     res.positions.assign(n, 0);
     int cur_pos = 0;
-    const size_t warmup = static_cast<size_t>(std::max({cfg.ema_slow_period, cfg.rsi_period, cfg.bb_period, 10}));
+    int warmup_i = std::max({cfg.ema_slow_period, cfg.rsi_period, cfg.bb_period, 10});
+    if (cfg.strategy == BacktestStrategyKind::PairsZScore && pair_zscore_override.size() != n) {
+        warmup_i = std::max(warmup_i, std::max(5, cfg.zscore_window));
+    }
+    const size_t warmup = static_cast<size_t>(warmup_i);
 
     for (size_t t = 0; t < n; ++t) {
         if (t < warmup) {
@@ -765,7 +792,9 @@ BacktestResult runStrategyBacktest(const std::vector<double>& raw_prices,
             tr.entry_price = open_px;
             tr.exit_price = prices[t - 1];
             tr.holding_bars = (t - 1 >= open_idx) ? (t - 1 - open_idx) : 1;
-            const double raw_ret = static_cast<double>(held_pos) * (tr.exit_price - tr.entry_price) / std::max(std::abs(tr.entry_price), 1e-9);
+            const double raw_ret = (std::abs(tr.entry_price) > 1e-12)
+                                       ? (static_cast<double>(held_pos) * (tr.exit_price - tr.entry_price) / std::abs(tr.entry_price))
+                                       : 0.0;
             tr.net_return_pct = (raw_ret - 2.0 * cost_per_unit_turn) * 100.0;
             tr.pnl_usd = open_eq * (tr.net_return_pct * 0.01);
             res.trades.push_back(std::move(tr));
@@ -794,8 +823,11 @@ BacktestResult runStrategyBacktest(const std::vector<double>& raw_prices,
         tr.entry_price = open_px;
         tr.exit_price = prices.back();
         tr.holding_bars = (n - 1 >= open_idx) ? (n - 1 - open_idx) : 1;
-        const double raw_ret = static_cast<double>(held_pos) * (tr.exit_price - tr.entry_price) / std::max(std::abs(tr.entry_price), 1e-9);
-        tr.net_return_pct = (raw_ret - 2.0 * cost_per_unit_turn) * 100.0;
+        const double raw_ret = (std::abs(tr.entry_price) > 1e-12)
+                                   ? (static_cast<double>(held_pos) * (tr.exit_price - tr.entry_price) / std::abs(tr.entry_price))
+                                   : 0.0;
+        // Mark-to-market open position at final bar: only entry side cost was incurred
+        tr.net_return_pct = (raw_ret - cost_per_unit_turn) * 100.0;
         tr.pnl_usd = open_eq * (tr.net_return_pct * 0.01);
         res.trades.push_back(std::move(tr));
     }

@@ -46,8 +46,8 @@ std::vector<VolatilityConePoint> buildVolatilityCones(
             windows.push_back(w);
         }
     }
-    if (windows.empty()) {
-        const int step = std::max(1, max_h / 4);
+    if (windows.empty() && max_h >= 2) {
+        const int step = std::max(2, max_h / 4);
         for (int w = step; w <= max_h && static_cast<size_t>(w + 3) < n; w += step) {
             windows.push_back(w);
         }
@@ -129,9 +129,15 @@ VolatilityModelResult fitEwmaVolatility(const std::vector<double>& returns,
     res.model_name = "EWMA (RiskMetrics)";
     res.kind = VolatilityModelKind::Ewma;
     const size_t n = returns.size();
-    if (n < 10 || horizon < 1) {
-        res.error = "Need at least 10 return observations for EWMA volatility.";
+    if (n < 10 || horizon < 1 || !std::isfinite(lambda) || !std::isfinite(annualization) || annualization <= 0.0) {
+        res.error = "Need at least 10 finite return observations and positive annualization for EWMA volatility.";
         return res;
+    }
+    for (double r : returns) {
+        if (!std::isfinite(r)) {
+            res.error = "EWMA volatility input contains non-finite values.";
+            return res;
+        }
     }
 
     lambda = std::clamp(lambda, 0.50, 0.995);
@@ -197,9 +203,15 @@ VolatilityModelResult fitGarch11(const std::vector<double>& returns,
     res.model_name = "GARCH(1,1)";
     res.kind = VolatilityModelKind::Garch11;
     const size_t n = returns.size();
-    if (n < 20 || horizon < 1) {
-        res.error = "Need at least 20 return observations for GARCH(1,1).";
+    if (n < 20 || horizon < 1 || !std::isfinite(annualization) || annualization <= 0.0) {
+        res.error = "Need at least 20 return observations and positive annualization for GARCH(1,1).";
         return res;
+    }
+    for (double r : returns) {
+        if (!std::isfinite(r)) {
+            res.error = "GARCH(1,1) input contains non-finite values.";
+            return res;
+        }
     }
 
     double mean = 0.0;
@@ -313,9 +325,15 @@ VolatilityModelResult fitGjrGarch11(const std::vector<double>& returns,
     res.model_name = "GJR-GARCH(1,1)";
     res.kind = VolatilityModelKind::GjrGarch11;
     const size_t n = returns.size();
-    if (n < 24 || horizon < 1) {
-        res.error = "Need at least 24 return observations for GJR-GARCH(1,1).";
+    if (n < 24 || horizon < 1 || !std::isfinite(annualization) || annualization <= 0.0) {
+        res.error = "Need at least 24 return observations and positive annualization for GJR-GARCH(1,1).";
         return res;
+    }
+    for (double r : returns) {
+        if (!std::isfinite(r)) {
+            res.error = "GJR-GARCH(1,1) input contains non-finite values.";
+            return res;
+        }
     }
 
     double mean = 0.0;

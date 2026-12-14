@@ -1,5 +1,7 @@
 #include "ui/AppState.h"
 
+#include "ui/Theme.h"
+
 #include "data/Exporters.h"
 #include "data/GoogleSheetsFetcher.h"
 #include "data/Parsers.h"
@@ -37,9 +39,11 @@ void AppState::initWithDefaultSample() {
 }
 
 void AppState::loadSample(data::SampleDatasetId id) {
+    ++workbook_gen;
     workbook = data::createSampleDataset(id);
     pipeline_cfg = data::TransformPipelineConfig{};
     selected_series_name.clear();
+    portfolio.bl_views.clear();
     join_left_sheet = 0;
     join_right_sheet = (workbook.sheets.size() > 1) ? 1 : 0;
     rebuildWorkingTableAsync();
@@ -48,6 +52,7 @@ void AppState::loadSample(data::SampleDatasetId id) {
 
 void AppState::loadFileAsync(const std::string& filepath) {
     if (filepath.empty()) return;
+    const uint64_t wb_gen = ++workbook_gen;
     auto result_ptr = std::make_shared<data::LoadResult>();
     const std::string fname = std::filesystem::path(filepath).filename().string();
 
@@ -58,7 +63,8 @@ void AppState::loadFileAsync(const std::string& filepath) {
             *result_ptr = data::loadWorkbookFromFile(filepath);
             job.setProgress(0.95f);
         },
-        [this, result_ptr](const quant::JobHandle& job) {
+        [this, wb_gen, result_ptr](const quant::JobHandle& job) {
+            if (wb_gen != workbook_gen || job.isCancelled()) return;
             if (!job.error.empty()) {
                 setToast("Load failed: " + job.error, true, 6.0f);
                 return;
@@ -70,6 +76,7 @@ void AppState::loadFileAsync(const std::string& filepath) {
             workbook = std::move(result_ptr->workbook);
             pipeline_cfg = data::TransformPipelineConfig{};
             selected_series_name.clear();
+            portfolio.bl_views.clear();
             join_left_sheet = 0;
             join_right_sheet = (workbook.sheets.size() > 1) ? 1 : 0;
             setToast("Loaded " + workbook.source_name + " (" + std::to_string(workbook.sheets.size()) + " sheet(s))", false);
@@ -82,6 +89,7 @@ void AppState::loadGoogleSheetAsync(const std::string& url) {
         setToast("Please provide a Google Sheets URL.", true);
         return;
     }
+    const uint64_t wb_gen = ++workbook_gen;
     auto result_ptr = std::make_shared<data::LoadResult>();
     worker.submit(
         "Fetching Google Sheet...",
@@ -90,7 +98,8 @@ void AppState::loadGoogleSheetAsync(const std::string& url) {
             *result_ptr = data::fetchGoogleSheetOrUrl(url);
             job.setProgress(0.95f);
         },
-        [this, result_ptr](const quant::JobHandle& job) {
+        [this, wb_gen, result_ptr](const quant::JobHandle& job) {
+            if (wb_gen != workbook_gen || job.isCancelled()) return;
             if (!job.error.empty()) {
                 setToast("Fetch error: " + job.error, true, 7.0f);
                 return;
@@ -102,6 +111,9 @@ void AppState::loadGoogleSheetAsync(const std::string& url) {
             workbook = std::move(result_ptr->workbook);
             pipeline_cfg = data::TransformPipelineConfig{};
             selected_series_name.clear();
+            portfolio.bl_views.clear();
+            join_left_sheet = 0;
+            join_right_sheet = (workbook.sheets.size() > 1) ? 1 : 0;
             setToast("Imported Google Sheet (" + std::to_string(workbook.activeSheet()->rowCount()) + " rows)", false);
             rebuildWorkingTableAsync();
         });
@@ -109,6 +121,7 @@ void AppState::loadGoogleSheetAsync(const std::string& url) {
 
 void AppState::mergeExternalFileAsync(const std::string& filepath, data::JoinType join_type) {
     if (filepath.empty() || !workbook.activeSheet()) return;
+    const uint64_t wb_gen = workbook_gen;
     const data::DataTable left_copy = *workbook.activeSheet();
     auto merged_ptr = std::make_shared<data::DataTable>();
     auto err_ptr = std::make_shared<std::string>();
@@ -125,7 +138,12 @@ void AppState::mergeExternalFileAsync(const std::string& filepath, data::JoinTyp
             job.setProgress(0.65f);
             *merged_ptr = data::joinTablesOnDate(left_copy, loaded.workbook.sheets.front(), join_type, *err_ptr);
         },
-        [this, merged_ptr, err_ptr](const quant::JobHandle&) {
+        [this, wb_gen, merged_ptr, err_ptr](const quant::JobHandle& job) {
+            if (wb_gen != workbook_gen || job.isCancelled()) return;
+            if (!job.error.empty()) {
+                setToast("Join failed: " + job.error, true, 6.0f);
+                return;
+            }
             if (!err_ptr->empty() || merged_ptr->empty()) {
                 setToast("Join failed: " + *err_ptr, true, 6.0f);
                 return;
@@ -168,6 +186,7 @@ void AppState::selectSheet(int index) {
     if (workbook.active_sheet_index == index) return;
     workbook.active_sheet_index = index;
     selected_series_name.clear();
+    portfolio.bl_views.clear();
     rebuildWorkingTableAsync();
 }
 
@@ -201,10 +220,18 @@ void AppState::rebuildWorkingTableAsync() {
             job.setProgress(0.95f);
         },
         [this, gen, out](const quant::JobHandle& job) {
-            if (gen != pipeline_generation || !job.error.empty()) return;
+            if (gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
             working_table = std::move(out->table);
             health_report = std::move(out->health);
             fitted_boxcox_lambda = out->fitted_lambda;
+            raw_col_missing_counts.clear();
+            if (const auto* raw_s = workbook.activeSheet()) {
+                raw_col_missing_counts.reserve(raw_s->columns.size());
+                for (const auto& c : raw_s->columns) raw_col_missing_counts.push_back(c.missingCount());
+            }
+            forecast.leaderboard = quant::LeaderboardReport{};
+            forecast.mc_result = quant::MonteCarloResult{};
+            notifyPlotsDataChanged();
 
             // Keep selected series valid
             if (selected_series_name.empty() || working_table.findColumnIndex(selected_series_name) < 0) {
@@ -240,6 +267,7 @@ struct ExtractedSeriesBundle {
     std::vector<std::vector<double>> exog;
     bool has_date = false;
     double step_x = 1.0;
+    data::CalendarStep calendar_step = data::CalendarStep::FixedSeconds;
     double periods_per_year = 252.0;
     int inferred_seasonal_period = 1;
 };
@@ -319,6 +347,7 @@ ExtractedSeriesBundle extractForecastBundle(const AppState& state) {
     }
 
     const std::string& freq = state.health_report.inferred_frequency;
+    b.calendar_step = b.has_date ? data::calendarStepFromFrequency(freq) : data::CalendarStep::FixedSeconds;
     if (freq == "Daily") {
         b.periods_per_year = 252.0;
         b.inferred_seasonal_period = 5;
@@ -342,6 +371,8 @@ ExtractedSeriesBundle extractForecastBundle(const AppState& state) {
 
 void AppState::runForecastAutoFitAsync() {
     auto bundle = extractForecastBundle(*this);
+    forecast.attempted_pipeline_gen = pipeline_generation;
+    forecast.attempted_series_name = selected_series_name;
     if (bundle.y.size() < 12) {
         setToast("Need at least 12 valid observations in target series to forecast.", true);
         return;
@@ -468,13 +499,14 @@ void AppState::runForecastAutoFitAsync() {
             job.setProgress(0.98f);
         },
         [this, job_gen, pipe_gen, out](const quant::JobHandle& job) {
-            if (job_gen != forecast_job_gen || !job.error.empty()) return;
+            if (job_gen != forecast_job_gen || pipe_gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
             forecast.fitted_series_name = out->bundle.name;
             forecast.fitted_pipeline_gen = pipe_gen;
             forecast.hist_x = std::move(out->bundle.x);
             forecast.hist_y = std::move(out->bundle.y);
             forecast.has_date_x = out->bundle.has_date;
             forecast.step_x = out->bundle.step_x;
+            forecast.calendar_step = out->bundle.calendar_step;
             forecast.econ = std::move(out->econ);
             forecast.active_forecast = std::move(out->fc);
             forecast.vol_ewma = std::move(out->v_ewma);
@@ -482,6 +514,7 @@ void AppState::runForecastAutoFitAsync() {
             forecast.vol_gjr = std::move(out->v_gjr);
             forecast.vol_converted_from_levels = out->vol_from_levels;
             forecast.mc_cfg.periods_per_year = out->bundle.periods_per_year;
+            notifyPlotsDataChanged();
 
             if (!forecast.active_forecast.converged && !forecast.active_forecast.error.empty()) {
                 setToast(forecast.active_forecast.error, true, 5.0f);
@@ -502,7 +535,7 @@ void AppState::runForecastLeaderboardAsync() {
 
     quant::LeaderboardConfig lb_cfg;
     lb_cfg.forecast_horizon = std::clamp(forecast.horizon, 2, 180);
-    lb_cfg.cv_folds = std::clamp(forecast.cv_folds, 1, 5);
+    lb_cfg.cv_folds = std::clamp(forecast.cv_folds, 1, 10);
     lb_cfg.cv_horizon = std::clamp(forecast.cv_horizon, 2, 30);
     lb_cfg.seasonal_period = std::max(1, forecast.seasonal_period);
     lb_cfg.sarimax_cfg = forecast.sarimax_cfg;
@@ -548,13 +581,14 @@ void AppState::runForecastLeaderboardAsync() {
             job.setProgress(0.99f);
         },
         [this, job_gen, pipe_gen, out](const quant::JobHandle& job) {
-            if (job_gen != forecast_job_gen || !job.error.empty()) return;
+            if (job_gen != forecast_job_gen || pipe_gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
             forecast.fitted_series_name = out->bundle.name;
             forecast.fitted_pipeline_gen = pipe_gen;
             forecast.hist_x = std::move(out->bundle.x);
             forecast.hist_y = std::move(out->bundle.y);
             forecast.has_date_x = out->bundle.has_date;
             forecast.step_x = out->bundle.step_x;
+            forecast.calendar_step = out->bundle.calendar_step;
             forecast.econ = std::move(out->econ);
             forecast.leaderboard = std::move(out->lb);
             forecast.vol_ewma = std::move(out->v_ewma);
@@ -562,6 +596,7 @@ void AppState::runForecastLeaderboardAsync() {
             forecast.vol_gjr = std::move(out->v_gjr);
             forecast.vol_converted_from_levels = out->vol_from_levels;
             forecast.mc_cfg.periods_per_year = out->bundle.periods_per_year;
+            notifyPlotsDataChanged();
 
             if (forecast.leaderboard.ok && !forecast.leaderboard.entries.empty()) {
                 const auto best_kind = forecast.leaderboard.entries.front().kind;
@@ -585,6 +620,8 @@ void AppState::runVolatilitySuiteAsync() {
 
     const int vol_h = std::max(forecast.horizon, 21);
     const double lam = forecast.ewma_lambda;
+    const uint64_t job_gen = ++vol_job_gen;
+    const uint64_t pipe_gen = pipeline_generation;
     struct VolOut {
         quant::VolatilityModelResult ewma;
         quant::VolatilityModelResult garch;
@@ -599,17 +636,20 @@ void AppState::runVolatilitySuiteAsync() {
             const auto rets = quant::prepareReturnSeries(bundle.y, &out->from_levels);
             job.setProgress(0.20f);
             out->ewma = quant::fitEwmaVolatility(rets, vol_h, lam, bundle.periods_per_year);
+            if (job.isCancelled()) return;
             job.setProgress(0.55f);
             out->garch = quant::fitGarch11(rets, vol_h, bundle.periods_per_year);
+            if (job.isCancelled()) return;
             job.setProgress(0.85f);
             out->gjr = quant::fitGjrGarch11(rets, vol_h, bundle.periods_per_year);
         },
-        [this, out](const quant::JobHandle& job) {
-            if (!job.error.empty()) return;
+        [this, job_gen, pipe_gen, out](const quant::JobHandle& job) {
+            if (job_gen != vol_job_gen || pipe_gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
             forecast.vol_ewma = std::move(out->ewma);
             forecast.vol_garch = std::move(out->garch);
             forecast.vol_gjr = std::move(out->gjr);
             forecast.vol_converted_from_levels = out->from_levels;
+            notifyPlotsDataChanged();
             setToast("Updated EWMA / GARCH / GJR-GARCH volatility cones.", false, 3.0f);
         });
 }
@@ -624,6 +664,8 @@ void AppState::runMonteCarloAsync() {
     quant::MonteCarloConfig cfg = forecast.mc_cfg;
     cfg.horizon = std::clamp(forecast.horizon, 2, 252);
     cfg.periods_per_year = bundle.periods_per_year;
+    const uint64_t job_gen = ++mc_job_gen;
+    const uint64_t pipe_gen = pipeline_generation;
 
     auto out = std::make_shared<quant::MonteCarloResult>();
     worker.submit(
@@ -634,14 +676,16 @@ void AppState::runMonteCarloAsync() {
                 [&job](float p) { job.setProgress(p); },
                 &job.cancelled);
         },
-        [this, bundle, out](const quant::JobHandle& job) {
-            if (!job.error.empty()) return;
+        [this, job_gen, pipe_gen, bundle, out](const quant::JobHandle& job) {
+            if (job_gen != mc_job_gen || pipe_gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
             forecast.mc_result = std::move(*out);
+            notifyPlotsDataChanged();
             if (forecast.hist_y.empty()) {
                 forecast.hist_x = bundle.x;
                 forecast.hist_y = bundle.y;
                 forecast.has_date_x = bundle.has_date;
                 forecast.step_x = bundle.step_x;
+                forecast.calendar_step = bundle.calendar_step;
                 forecast.fitted_series_name = bundle.name;
             }
             if (forecast.mc_result.ok) {
@@ -776,6 +820,8 @@ MultiAssetExtract extractMultiAssetMatrix(const AppState& state) {
 
 void AppState::runRiskAndFactorsAsync() {
     auto bundle = extractMultiAssetMatrix(*this);
+    risk.attempted_pipeline_gen = pipeline_generation;
+    risk.attempted_series_name = selected_series_name;
     if (bundle.returns_T_x_N.rows() < 12 || bundle.names.empty()) {
         setToast("Need at least 12 valid observations for Risk & Factor analytics.", true);
         return;
@@ -876,12 +922,13 @@ void AppState::runRiskAndFactorsAsync() {
             job.setProgress(0.98f);
         },
         [this, job_gen, pipe_gen, out](const quant::JobHandle& job) {
-            if (job_gen != risk_job_gen || !job.error.empty()) return;
+            if (job_gen != risk_job_gen || pipe_gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
             risk.fitted_pipeline_gen = pipe_gen;
             risk.target_name = out->bundle.names.front();
             risk.ret_x = std::move(out->bundle.ret_x);
             risk.has_date_x = out->bundle.has_date;
             risk.perf = std::move(out->perf);
+            notifyPlotsDataChanged();
             risk.tail_risk = std::move(out->tail);
             risk.crisis_scenarios = std::move(out->crisis);
             risk.factor_reg = std::move(out->factor_reg);
@@ -891,6 +938,7 @@ void AppState::runRiskAndFactorsAsync() {
 
 void AppState::runPortfolioAndStatArbAsync() {
     auto bundle = extractMultiAssetMatrix(*this);
+    portfolio.attempted_pipeline_gen = pipeline_generation;
     if (bundle.names.size() < 2 || bundle.returns_T_x_N.rows() < 12) {
         setToast("Need at least 2 numeric asset columns and 12 observations for Portfolio & Stat-Arb.", true);
         return;
@@ -939,11 +987,14 @@ void AppState::runPortfolioAndStatArbAsync() {
             job.setProgress(0.99f);
         },
         [this, job_gen, pipe_gen, out](const quant::JobHandle& job) {
-            if (job_gen != portfolio_job_gen || !job.error.empty()) return;
+            if (job_gen != portfolio_job_gen || pipe_gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
             portfolio.fitted_pipeline_gen = pipe_gen;
             portfolio.price_x = std::move(out->bundle.price_x);
             portfolio.has_date_x = out->bundle.has_date;
+            portfolio.cached_asset_names = std::move(out->bundle.names);
+            portfolio.cached_returns = std::move(out->bundle.returns_T_x_N);
             portfolio.opt_suite = std::move(out->opt);
+            notifyPlotsDataChanged();
             portfolio.stat_arb = std::move(out->arb);
             portfolio.xcorr = std::move(out->xcorr);
             portfolio.selected_pair_idx = 0;
@@ -956,19 +1007,23 @@ void AppState::runPortfolioAndStatArbAsync() {
 
 void AppState::updateSelectedPairCrossCorr() {
     const auto& pairs = portfolio.stat_arb.pairs;
-    if (pairs.empty()) return;
+    if (pairs.empty() || portfolio.cached_returns.rows() < 10) return;
     const int idx = std::clamp(portfolio.selected_pair_idx, 0, static_cast<int>(pairs.size()) - 1);
     const auto& pr = pairs[static_cast<size_t>(idx)];
-    const auto bundle = extractMultiAssetMatrix(*this);
-    if (pr.idx_a < 0 || pr.idx_b < 0 ||
-        pr.idx_a >= bundle.returns_T_x_N.cols() || pr.idx_b >= bundle.returns_T_x_N.cols()) {
+    int col_a = -1, col_b = -1;
+    for (size_t c = 0; c < portfolio.cached_asset_names.size(); ++c) {
+        if (portfolio.cached_asset_names[c] == pr.asset_a) col_a = static_cast<int>(c);
+        if (portfolio.cached_asset_names[c] == pr.asset_b) col_b = static_cast<int>(c);
+    }
+    if (col_a < 0 || col_b < 0 ||
+        col_a >= portfolio.cached_returns.cols() || col_b >= portfolio.cached_returns.cols()) {
         return;
     }
-    const Eigen::Index T = bundle.returns_T_x_N.rows();
+    const Eigen::Index T = portfolio.cached_returns.rows();
     std::vector<double> rx(static_cast<size_t>(T)), ry(static_cast<size_t>(T));
     for (Eigen::Index t = 0; t < T; ++t) {
-        rx[static_cast<size_t>(t)] = bundle.returns_T_x_N(t, pr.idx_a);
-        ry[static_cast<size_t>(t)] = bundle.returns_T_x_N(t, pr.idx_b);
+        rx[static_cast<size_t>(t)] = portfolio.cached_returns(t, col_a);
+        ry[static_cast<size_t>(t)] = portfolio.cached_returns(t, col_b);
     }
     portfolio.xcorr = quant::computeCrossCorrelation(pr.asset_a, rx, pr.asset_b, ry, portfolio.xcorr_max_lag);
 }
@@ -1071,8 +1126,9 @@ void AppState::runMonteCarloDcfAsync() {
             job.setProgress(0.98f);
         },
         [this, gen, out](const quant::JobHandle& job) {
-            if (gen != mc_dcf_job_gen || !job.error.empty()) return;
+            if (gen != mc_dcf_job_gen || job.isCancelled() || !job.error.empty()) return;
             corporate.mc_dcf_res = std::move(*out);
+            notifyPlotsDataChanged();
         });
 }
 
@@ -1087,6 +1143,7 @@ void AppState::syncDerivativesFromWorkbook() {
             if (std::isfinite(col[i]) && col[i] > 1.0 && col[i] < 200000.0) {
                 derivatives.opt_in.spot = col[i];
                 derivatives.opt_in.strike = std::round(col[i]);
+                derivatives.spot_slider_anchor = col[i];
                 break;
             }
         }
@@ -1116,10 +1173,13 @@ void AppState::recomputeDerivativesAndRates() {
     derivatives.bond_res = quant::priceFixedRateBond(derivatives.bond_in);
     bool ytm_ok = false;
     derivatives.solved_bond_ytm = quant::solveBondYtm(derivatives.bond_in, derivatives.bond_market_price, &ytm_ok);
+    derivatives.solved_bond_ytm_ok = ytm_ok;
     derivatives.ns_res = quant::fitNelsonSiegelCurve(derivatives.curve_tenors, derivatives.curve_yields);
 }
 
 void AppState::runSignalsAndBacktestAsync() {
+    signals.attempted_pipeline_gen = pipeline_generation;
+    signals.attempted_series_name = selected_series_name;
     const int y_idx = activeSeriesColumnIndex();
     if (y_idx < 0 || working_table.empty()) return;
 
@@ -1160,6 +1220,7 @@ void AppState::runSignalsAndBacktestAsync() {
     // Optional pairs Z-score override if Stat-Arb scanner already found a top pair matching length
     std::vector<double> pair_z;
     if (bt_cfg.strategy == quant::BacktestStrategyKind::PairsZScore &&
+        portfolio.fitted_pipeline_gen == pipeline_generation &&
         portfolio.stat_arb.ok && !portfolio.stat_arb.pairs.empty()) {
         const int pidx = std::clamp(portfolio.selected_pair_idx, 0, static_cast<int>(portfolio.stat_arb.pairs.size()) - 1);
         const auto& pr = portfolio.stat_arb.pairs[static_cast<size_t>(pidx)];
@@ -1210,7 +1271,7 @@ void AppState::runSignalsAndBacktestAsync() {
             job.setProgress(0.99f);
         },
         [this, job_gen, pipe_gen, sname, has_date, out](const quant::JobHandle& job) {
-            if (job_gen != signals_job_gen || !job.error.empty()) return;
+            if (job_gen != signals_job_gen || pipe_gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
             signals.fitted_pipeline_gen = pipe_gen;
             signals.series_name = sname;
             signals.has_date_x = has_date;
@@ -1223,6 +1284,7 @@ void AppState::runSignalsAndBacktestAsync() {
             signals.anomalies = std::move(out->anom);
             signals.indicators = std::move(out->ind);
             signals.backtest = std::move(out->bt);
+            notifyPlotsDataChanged();
         });
 }
 
@@ -1236,8 +1298,10 @@ void AppState::exportCsvAsync(const std::string& filepath) {
             job.setProgress(0.3f);
             data::exportTableToCsv(copy, filepath, *err);
         },
-        [this, filepath, err](const quant::JobHandle&) {
-            if (!err->empty()) setToast(*err, true, 6.0f);
+        [this, filepath, err](const quant::JobHandle& job) {
+            if (job.isCancelled()) return;
+            if (!job.error.empty()) setToast("CSV export failed: " + job.error, true, 6.0f);
+            else if (!err->empty()) setToast(*err, true, 6.0f);
             else setToast("Exported CSV to " + std::filesystem::path(filepath).filename().string(), false);
         });
 }
@@ -1254,8 +1318,10 @@ void AppState::exportXlsxAsync(const std::string& filepath) {
             job.setProgress(0.3f);
             data::exportReportToXlsx(copy, hcopy, filepath, src, *err);
         },
-        [this, filepath, err](const quant::JobHandle&) {
-            if (!err->empty()) setToast(*err, true, 6.0f);
+        [this, filepath, err](const quant::JobHandle& job) {
+            if (job.isCancelled()) return;
+            if (!job.error.empty()) setToast("Excel export failed: " + job.error, true, 6.0f);
+            else if (!err->empty()) setToast(*err, true, 6.0f);
             else setToast("Exported Excel report to " + std::filesystem::path(filepath).filename().string(), false);
         });
 }
@@ -1272,8 +1338,10 @@ void AppState::exportMarkdownAsync(const std::string& filepath) {
             job.setProgress(0.3f);
             data::exportTearsheetToMarkdown(copy, hcopy, filepath, src, *err);
         },
-        [this, filepath, err](const quant::JobHandle&) {
-            if (!err->empty()) setToast(*err, true, 6.0f);
+        [this, filepath, err](const quant::JobHandle& job) {
+            if (job.isCancelled()) return;
+            if (!job.error.empty()) setToast("Markdown export failed: " + job.error, true, 6.0f);
+            else if (!err->empty()) setToast(*err, true, 6.0f);
             else setToast("Exported Markdown tearsheet to " + std::filesystem::path(filepath).filename().string(), false);
         });
 }
@@ -1290,8 +1358,10 @@ void AppState::exportHtmlAsync(const std::string& filepath) {
             job.setProgress(0.3f);
             data::exportTearsheetToHtml(copy, hcopy, filepath, src, *err);
         },
-        [this, filepath, err](const quant::JobHandle&) {
-            if (!err->empty()) setToast(*err, true, 6.0f);
+        [this, filepath, err](const quant::JobHandle& job) {
+            if (job.isCancelled()) return;
+            if (!job.error.empty()) setToast("HTML export failed: " + job.error, true, 6.0f);
+            else if (!err->empty()) setToast(*err, true, 6.0f);
             else setToast("Exported HTML tearsheet to " + std::filesystem::path(filepath).filename().string(), false);
         });
 }
@@ -1334,21 +1404,27 @@ int AppState::activeSeriesColumnIndex() const noexcept {
 
 std::string openNativeFileDialog() {
 #ifdef _WIN32
-    char file_buf[4096] = {};
-    OPENFILENAMEA ofn{};
+    wchar_t file_buf[4096] = {};
+    OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = GetActiveWindow();
     ofn.lpstrFilter =
-        "Supported Datasets (*.xlsx;*.csv;*.tsv;*.json)\0*.xlsx;*.csv;*.tsv;*.json\0"
-        "Excel Workbooks (*.xlsx)\0*.xlsx\0"
-        "CSV / TSV Files (*.csv;*.tsv)\0*.csv;*.tsv\0"
-        "JSON Datasets (*.json)\0*.json\0"
-        "All Files (*.*)\0*.*\0";
+        L"Supported Datasets (*.xlsx;*.csv;*.tsv;*.json)\0*.xlsx;*.csv;*.tsv;*.json\0"
+        L"Excel Workbooks (*.xlsx)\0*.xlsx\0"
+        L"CSV / TSV Files (*.csv;*.tsv)\0*.csv;*.tsv\0"
+        L"JSON Datasets (*.json)\0*.json\0"
+        L"All Files (*.*)\0*.*\0";
     ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = sizeof(file_buf);
-    ofn.lpstrTitle = "Fiskal's Analysis Tool - Open Dataset";
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(file_buf) / sizeof(file_buf[0]));
+    ofn.lpstrTitle = L"Fiskal's Analysis Tool - Open Dataset";
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-    if (GetOpenFileNameA(&ofn)) {
-        return std::string(file_buf);
+    if (GetOpenFileNameW(&ofn)) {
+        const int len = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, nullptr, 0, nullptr, nullptr);
+        if (len > 1) {
+            std::string out(static_cast<size_t>(len - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, out.data(), len, nullptr, nullptr);
+            return out;
+        }
     }
     return {};
 #else
@@ -1358,32 +1434,52 @@ std::string openNativeFileDialog() {
 
 std::string saveNativeFileDialog(const char* default_name, const char* filter_label, const char* extension) {
 #ifdef _WIN32
-    char file_buf[4096] = {};
-    if (default_name) {
-        std::snprintf(file_buf, sizeof(file_buf), "%s", default_name);
-    }
-    std::string filter;
-    filter.append(filter_label);
-    filter.push_back('\0');
-    filter.append("*.");
-    filter.append(extension);
-    filter.push_back('\0');
-    filter.append("All Files (*.*)");
-    filter.push_back('\0');
-    filter.append("*.*");
-    filter.push_back('\0');
-    filter.push_back('\0');
+    auto toWide = [](const char* s) -> std::wstring {
+        if (!s || !s[0]) return {};
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+        if (n <= 1) return {};
+        std::wstring out(static_cast<size_t>(n - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), n);
+        return out;
+    };
 
-    OPENFILENAMEA ofn{};
+    wchar_t file_buf[4096] = {};
+    const std::wstring wdef = toWide(default_name);
+    if (!wdef.empty()) {
+        const size_t ncpy = std::min<size_t>(wdef.size(), 4095);
+        std::copy_n(wdef.data(), ncpy, file_buf);
+        file_buf[ncpy] = L'\0';
+    }
+    const std::wstring wlabel = toWide(filter_label);
+    const std::wstring wext = toWide(extension);
+    std::wstring filter;
+    filter.append(wlabel);
+    filter.push_back(L'\0');
+    filter.append(L"*.");
+    filter.append(wext);
+    filter.push_back(L'\0');
+    filter.append(L"All Files (*.*)");
+    filter.push_back(L'\0');
+    filter.append(L"*.*");
+    filter.push_back(L'\0');
+    filter.push_back(L'\0');
+
+    OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = GetActiveWindow();
     ofn.lpstrFilter = filter.c_str();
     ofn.lpstrFile = file_buf;
-    ofn.nMaxFile = sizeof(file_buf);
-    ofn.lpstrDefExt = extension;
-    ofn.lpstrTitle = "Fiskal's Analysis Tool - Export";
+    ofn.nMaxFile = static_cast<DWORD>(sizeof(file_buf) / sizeof(file_buf[0]));
+    ofn.lpstrDefExt = wext.c_str();
+    ofn.lpstrTitle = L"Fiskal's Analysis Tool - Export";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
-    if (GetSaveFileNameA(&ofn)) {
-        return std::string(file_buf);
+    if (GetSaveFileNameW(&ofn)) {
+        const int len = WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, nullptr, 0, nullptr, nullptr);
+        if (len > 1) {
+            std::string out(static_cast<size_t>(len - 1), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, file_buf, -1, out.data(), len, nullptr, nullptr);
+            return out;
+        }
     }
     return {};
 #else

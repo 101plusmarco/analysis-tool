@@ -52,8 +52,8 @@ void drawOptionsGreeksTab(const AppState& state) {
     }
 
     // Subplot 1: Option Payoff & Current Mark-to-Market P&L
-    if (ImPlot::BeginPlot("Long Option P&L Profile (Expiration vs Current BSM)", ImVec2(left_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Underlying Spot Price ($)", "P&L ($ / Share)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("Long Option P&L Profile (Expiration vs Current BSM)", ImVec2(left_w, plot_h), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxes("Underlying Spot Price ($)", "P&L ($ / Share)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         ImPlot::PlotLine("Expiration Payoff P&L", spots.data(), exp_pnl.data(), kPts,
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Cobalt, ImPlotProp_LineWeight, lw));
         ImPlot::PlotLine("Current BSM P&L (T > 0)", spots.data(), cur_pnl.data(), kPts,
@@ -67,10 +67,10 @@ void drawOptionsGreeksTab(const AppState& state) {
     if (side_by_side) ImGui::SameLine(0.0f, gap);
 
     // Subplot 2: Delta & Gamma Profile across Spot
-    if (ImPlot::BeginPlot("Greeks Profile Across Spot (Delta & Gamma)", ImVec2(right_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxis(ImAxis_X1, "Underlying Spot ($)", ImPlotAxisFlags_AutoFit);
-        ImPlot::SetupAxis(ImAxis_Y1, "Delta", ImPlotAxisFlags_AutoFit);
-        ImPlot::SetupAxis(ImAxis_Y2, "Gamma", ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_Opposite);
+    if (beginInteractivePlot("Greeks Profile Across Spot (Delta & Gamma)", ImVec2(right_w, plot_h), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxis(ImAxis_X1, "Underlying Spot ($)", ImPlotAxisFlags_None);
+        ImPlot::SetupAxis(ImAxis_Y1, "Delta", ImPlotAxisFlags_None);
+        ImPlot::SetupAxis(ImAxis_Y2, "Gamma", ImPlotAxisFlags_Opposite);
 
         ImPlot::SetAxes(ImAxis_X1, ImAxis_Y1);
         ImPlot::PlotLine("Delta", spots.data(), deltas.data(), kPts,
@@ -103,16 +103,35 @@ void drawOptionsGreeksTab(const AppState& state) {
             ImGui::TableSetColumnIndex(3); ImGui::PushStyleColor(ImGuiCol_Text, c2); ImGui::Text(fmt2, v2); ImGui::PopStyleColor();
         };
 
-        row4("BSM Fair Price", "$%.4f", bs.price, ThemePalette::Cobalt,
-             "CRR American Price", "$%.4f", bin.american_price, ThemePalette::Amber);
-        row4("Intrinsic / Time Value", "$%.4f", bs.time_value, ThemePalette::TextPrimary,
-             "Early Exercise Premium", "$%.4f", bin.early_exercise_premium, ThemePalette::MintTeal);
+        auto row4Str = [](const char* k1, const std::string& v1, const ImVec4& c1,
+                          const char* k2, const std::string& v2, const ImVec4& c2) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(k1);
+            ImGui::TableSetColumnIndex(1); ImGui::PushStyleColor(ImGuiCol_Text, c1); ImGui::TextUnformatted(v1.c_str()); ImGui::PopStyleColor();
+            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(k2);
+            ImGui::TableSetColumnIndex(3); ImGui::PushStyleColor(ImGuiCol_Text, c2); ImGui::TextUnformatted(v2.c_str()); ImGui::PopStyleColor();
+        };
+        auto fmtD = [](const char* fmt, double v) {
+            char b[64];
+            std::snprintf(b, sizeof(b), fmt, v);
+            return std::string(b);
+        };
+        char iv_tv_buf[64];
+        std::snprintf(iv_tv_buf, sizeof(iv_tv_buf), "$%.3f / $%.3f", bs.intrinsic, bs.time_value);
+
+        row4Str("BSM Fair Price", fmtD("$%.4f", bs.price), ThemePalette::Cobalt,
+                "CRR American Price", bin.ok ? fmtD("$%.4f", bin.american_price) : "N/A (increase steps)",
+                bin.ok ? ThemePalette::Amber : ThemePalette::CoralRose);
+        row4Str("Intrinsic / Time Value", iv_tv_buf, ThemePalette::TextPrimary,
+                "Early Exercise Premium", bin.ok ? fmtD("$%.4f", bin.early_exercise_premium) : "N/A",
+                bin.ok ? ThemePalette::MintTeal : ThemePalette::TextMuted);
         row4("Delta (dV/dS)", "%+.4f", bs.delta, ThemePalette::MintTeal,
              "Vanna (dDelta/dVol)", "%+.4f", bs.vanna, ThemePalette::Violet);
         row4("Gamma (d2V/dS2)", "%.5f", bs.gamma, ThemePalette::Violet,
              "Volga / Vomma (d2V/dVol2)", "%+.4f", bs.volga, ThemePalette::Violet);
-        row4("Vega (per +1% vol)", "$%.4f", bs.vega * 0.01, ThemePalette::Amber,
-             "CRR European Price", "$%.4f", bin.european_price, ThemePalette::TextSecondary);
+        row4Str("Vega (per +1% vol)", fmtD("$%.4f", bs.vega * 0.01), ThemePalette::Amber,
+                "CRR European Price", bin.ok ? fmtD("$%.4f", bin.european_price) : "N/A",
+                ThemePalette::TextSecondary);
         row4("Theta (per calendar day)", "$%+.4f", bs.theta / 365.0, ThemePalette::CoralRose,
              "Rho (per +1% rate)", "$%+.4f", bs.rho * 0.01, ThemePalette::TextSecondary);
         ImGui::EndTable();
@@ -150,9 +169,9 @@ void drawIvSmileTab(const AppState& state) {
 
     ImGui::Spacing();
 
-    if (!dr.smile.empty() && ImPlot::BeginPlot("Implied Volatility Smile / Skew (Inverted Across Strikes via IV Solver)",
+    if (!dr.smile.empty() && beginInteractivePlot("Implied Volatility Smile / Skew (Inverted Across Strikes via IV Solver)",
                                                ImVec2(-1.0f, -1.0f), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Strike Price ($)", "Implied Volatility (%)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Strike Price ($)", "Implied Volatility (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         std::vector<double> ks(dr.smile.size()), ivs(dr.smile.size());
         for (size_t i = 0; i < dr.smile.size(); ++i) {
             ks[i] = dr.smile[i].strike;
@@ -177,8 +196,8 @@ void drawBondAnalyticsTab(const AppState& state) {
     const float plot_h = std::max(dp(200.0f), avail_h * 0.56f);
     const float lw = std::max(1.5f, 2.0f * uiScale());
 
-    if (ImPlot::BeginPlot("Fixed-Rate Bond Price-Yield Convexity Curve", ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Yield to Maturity (%)", "Clean Bond Price ($)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("Fixed-Rate Bond Price-Yield Convexity Curve", ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxes("Yield to Maturity (%)", "Clean Bond Price ($)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         ImPlot::PlotLine("Exact Bond Price", b.curve_yields.data(), b.curve_prices.data(),
                          static_cast<int>(b.curve_yields.size()),
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Cobalt, ImPlotProp_LineWeight, lw));
@@ -227,8 +246,20 @@ void drawBondAnalyticsTab(const AppState& state) {
              "Modified Duration", "%.3f yrs", b.modified_duration, ThemePalette::Amber);
         row4("DV01 (per 1bp shock)", "$%.4f", b.dv01, ThemePalette::CoralRose,
              "Convexity", "%.2f", b.convexity, ThemePalette::Violet);
-        row4("Market Price Input", "$%.2f", dr.bond_market_price, ThemePalette::TextSecondary,
-             "Solved Implied YTM", "%.3f%%", dr.solved_bond_ytm * 100.0, ThemePalette::MintTeal);
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted("Market Price Input");
+        ImGui::TableSetColumnIndex(1); ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary); ImGui::Text("$%.2f", dr.bond_market_price); ImGui::PopStyleColor();
+        ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted("Solved Implied YTM");
+        ImGui::TableSetColumnIndex(3);
+        if (dr.solved_bond_ytm_ok) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::MintTeal);
+            ImGui::Text("%.3f%%", dr.solved_bond_ytm * 100.0);
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::CoralRose);
+            ImGui::TextUnformatted("Out of range");
+            ImGui::PopStyleColor();
+        }
         ImGui::EndTable();
     }
     if (appFonts().mono_regular) ImGui::PopFont();
@@ -249,9 +280,9 @@ void drawNelsonSiegelTab(const AppState& state) {
         fwd_pct[i] = ns.implied_forward_curve[i] * 100.0;
     }
 
-    if (ImPlot::BeginPlot("Nelson-Siegel Sovereign Spot Curve & Implied Instantaneous Forward Rate (%)",
+    if (beginInteractivePlot("Nelson-Siegel Sovereign Spot Curve & Implied Instantaneous Forward Rate (%)",
                           ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Maturity Tenor (Years)", "Annualized Yield (%)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Maturity Tenor (Years)", "Annualized Yield (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
 
         ImPlot::PlotLine("Nelson-Siegel Spot Curve", ns.grid_tenors.data(), spot_pct.data(),
                          static_cast<int>(ns.grid_tenors.size()),
@@ -335,8 +366,13 @@ void drawDerivativesRatesCenterWorkspace(AppState& state, float x, float y, floa
         std::snprintf(s2, sizeof(s2), "Vanna %+.3f", dr.bsm.vanna);
         std::snprintf(b3, sizeof(b3), "$%.3f / %+.3f", dr.bsm.vega * 0.01, dr.bsm.theta / 365.0);
         std::snprintf(s3, sizeof(s3), "Vega(1%%) / Daily Theta");
-        std::snprintf(b4, sizeof(b4), "$%.3f", dr.binomial.american_price);
-        std::snprintf(s4, sizeof(s4), "Early Ex: +$%.3f", dr.binomial.early_exercise_premium);
+        if (dr.binomial.ok) {
+            std::snprintf(b4, sizeof(b4), "$%.3f", dr.binomial.american_price);
+            std::snprintf(s4, sizeof(s4), "Early Ex: +$%.3f", dr.binomial.early_exercise_premium);
+        } else {
+            std::snprintf(b4, sizeof(b4), "N/A");
+            std::snprintf(s4, sizeof(s4), "Increase tree steps");
+        }
         std::snprintf(b5, sizeof(b5), "$%.1f | %.2fy", dr.bond_res.price, dr.bond_res.modified_duration);
         std::snprintf(s5, sizeof(s5), "NS Fit: %.1f bps", dr.ns_res.rmse_bps);
 
@@ -424,7 +460,7 @@ void drawDerivativesRatesRightPanel(AppState& state, float x, float y, float wid
             dr.opt_in.type = (otype == 0) ? quant::OptionType::Call : quant::OptionType::Put;
             changed = true;
         }
-        const float spot_max = std::max(500.0f, static_cast<float>(dr.opt_in.spot * 2.0));
+        const float spot_max = std::max(500.0f, static_cast<float>(dr.spot_slider_anchor * 2.5));
         sliderF("##OptSpot", dr.opt_in.spot, 1.0f, spot_max, "Spot S: $%.2f");
         sliderF("##OptStrike", dr.opt_in.strike, 1.0f, spot_max, "Strike K: $%.2f");
         sliderF("##OptT", dr.opt_in.time_years, 0.02f, 5.0f, "Expiry T: %.2f yrs");
@@ -436,17 +472,24 @@ void drawDerivativesRatesRightPanel(AppState& state, float x, float y, float wid
 
         ImGui::Spacing();
         drawSectionHeader("IV SOLVER & SMILE");
-        sliderF("##MktOptPx", dr.market_option_price, 0.05f, std::max(100.0f, static_cast<float>(dr.opt_in.spot * 0.6)), "Mkt Opt Price: $%.2f");
+        sliderF("##MktOptPx", dr.market_option_price, 0.05f, std::max(100.0f, static_cast<float>(dr.spot_slider_anchor * 0.8)), "Mkt Opt Price: $%.2f");
         sliderF("##SmileSkew", dr.smile_skew, -0.50f, 0.30f, "Smile Skew: %+.2f");
         sliderF("##SmileConv", dr.smile_convexity, 0.0f, 1.00f, "Smile Curv: %.2f");
 
         ImGui::Spacing();
         drawSectionHeader("FIXED INCOME BOND PRICER");
+        const double prev_face = dr.bond_in.face_value;
         sliderF("##BondFace", dr.bond_in.face_value, 100.0f, 10000.0f, "Face Value: $%.0f");
+        if (prev_face > 1e-6 && std::abs(dr.bond_in.face_value - prev_face) > 1e-6) {
+            dr.bond_market_price *= (dr.bond_in.face_value / prev_face);
+        }
         sliderPct("##BondCpn", dr.bond_in.coupon_rate, 0.0f, 14.0f, "Coupon Rate: %.2f%%");
         sliderF("##BondMat", dr.bond_in.maturity_years, 1.0f, 30.0f, "Maturity: %.1f yrs");
         sliderPct("##BondYtm", dr.bond_in.ytm, 0.25f, 14.0f, "Market YTM: %.2f%%");
-        sliderF("##BondMktPx", dr.bond_market_price, 400.0f, 1600.0f, "Solve YTM @ Px: $%.1f");
+        const float px_lo = static_cast<float>(dr.bond_in.face_value * 0.40);
+        const float px_hi = static_cast<float>(dr.bond_in.face_value * 1.60);
+        dr.bond_market_price = std::clamp(dr.bond_market_price, static_cast<double>(px_lo), static_cast<double>(px_hi));
+        sliderF("##BondMktPx", dr.bond_market_price, px_lo, px_hi, "Solve YTM @ Px: $%.1f");
 
         ImGui::Spacing();
         drawSectionHeader("YIELD CURVE SOURCE");

@@ -84,11 +84,23 @@ struct Workbook {
     const DataTable* activeSheet() const noexcept;
 };
 
+enum class CalendarStep {
+    FixedSeconds = 0,
+    Monthly,
+    Quarterly,
+    Annual
+};
+
 // Portable UTC civil date utilities (Howard Hinnant algorithm)
 int64_t daysFromCivil(int year, unsigned month, unsigned day) noexcept;
 void civilFromDays(int64_t days, int& year, unsigned& month, unsigned& day) noexcept;
 double makeUtcTimestamp(int year, unsigned month, unsigned day,
                         int hour = 0, int minute = 0, int second = 0) noexcept;
+CalendarStep calendarStepFromFrequency(std::string_view inferred_freq) noexcept;
+double advanceUtcTimestamp(double base_unix_seconds,
+                           int steps,
+                           CalendarStep mode,
+                           double fixed_step_seconds = 86400.0) noexcept;
 double excelSerialToUtcTimestamp(double serial) noexcept;
 double utcTimestampToExcelSerial(double unix_seconds) noexcept;
 

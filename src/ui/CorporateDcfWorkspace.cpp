@@ -65,8 +65,8 @@ void drawStatementsForensicsTab(const AppState& state) {
         labels[i] = corp.ratios[i].period_label.c_str();
     }
 
-    if (ImPlot::BeginPlot("Margins, ROE & ROIC Progression (%)", ImVec2(left_w, top_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Reporting Period", "Percent (%)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("Margins, ROE & ROIC Progression (%)", ImVec2(left_w, top_h), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxes("Reporting Period", "Percent (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (n <= 20) ImPlot::SetupAxisTicks(ImAxis_X1, xs.data(), static_cast<int>(n), labels.data());
 
         ImPlot::PlotLine("Gross Margin %", xs.data(), gm.data(), static_cast<int>(n),
@@ -209,8 +209,8 @@ void drawDcfSensitivityTab(const AppState& state) {
         yr_lbl[i] = yr_str[i].c_str();
     }
 
-    if (ImPlot::BeginPlot("Projected Unlevered Free Cash Flow vs Present Value", ImVec2(left_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Projection Year", "Cash Flow ($M)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("Projected Unlevered Free Cash Flow vs Present Value", ImVec2(left_w, plot_h), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxes("Projection Year", "Cash Flow ($M)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         ImPlot::SetupAxisTicks(ImAxis_X1, ticks.data(), static_cast<int>(N), yr_lbl.data());
 
         ImPlot::PlotBars("Unlevered FCF", x1.data(), ufcf.data(), static_cast<int>(N), 0.34,
@@ -240,13 +240,13 @@ void drawDcfSensitivityTab(const AppState& state) {
         }
         const auto [mn_it, mx_it] = std::minmax_element(sens.implied_prices.begin(), sens.implied_prices.end());
         ImPlot::PushColormap(ImPlotColormap_Viridis);
-        if (ImPlot::BeginPlot("2D Sensitivity: WACC vs Terminal Growth -> Implied Share Price ($)",
+        if (beginInteractivePlot("2D Sensitivity: WACC vs Terminal Growth -> Implied Share Price ($)",
                               ImVec2(right_w, plot_h), ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText)) {
             ImPlot::SetupAxes("Terminal Growth (g)", "WACC",
                               ImPlotAxisFlags_NoGridLines | ImPlotAxisFlags_NoTickMarks,
                               ImPlotAxisFlags_NoGridLines | ImPlotAxisFlags_NoTickMarks | ImPlotAxisFlags_Invert);
-            ImPlot::SetupAxisLimits(ImAxis_X1, 0, G, ImPlotCond_Always);
-            ImPlot::SetupAxisLimits(ImAxis_Y1, 0, G, ImPlotCond_Always);
+            ImPlot::SetupAxisLimits(ImAxis_X1, 0, G, ImPlotCond_Once);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, 0, G, ImPlotCond_Once);
             ImPlot::SetupAxisTicks(ImAxis_X1, tpos.data(), G, g_ptrs.data());
             ImPlot::SetupAxisTicks(ImAxis_Y1, tpos.data(), G, w_ptrs.data());
             ImPlot::PlotHeatmap("##DcfHeat", sens.implied_prices.data(), G, G, *mn_it, *mx_it, "$%.1f",
@@ -331,10 +331,10 @@ void drawMonteCarloDcfTab(AppState& state) {
     if (appFonts().mono_regular) ImGui::PopFont();
 
     ImGui::Spacing();
-    if (ImPlot::BeginPlot("Monte Carlo DCF Intrinsic Share Price Distribution (10,000 Draws)",
+    if (beginInteractivePlot("Monte Carlo DCF Intrinsic Share Price Distribution (10,000 Draws)",
                           ImVec2(-1.0f, -1.0f), ImPlotFlags_Crosshairs)) {
         ImPlot::SetupAxes("Implied Fair Value / Share ($)", "Probability Density",
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (!mc.hist_centers.empty()) {
             ImPlot::PlotBars("Intrinsic Value Density", mc.hist_centers.data(), mc.hist_densities.data(),
                              static_cast<int>(mc.hist_centers.size()), mc.hist_bin_width * 0.90,
@@ -380,9 +380,17 @@ void drawFpaWaterfallAndSaasTab(const AppState& state) {
 
         if (ImPlot::BeginPlot("Budget vs Actuals Operating Profit Variance Waterfall ($M)",
                               ImVec2(left_w, plot_h), ImPlotFlags_NoLegend)) {
+            static double last_ymin = 0.0, last_ymax = 0.0;
+            static size_t last_b = 0;
+            const double lim_y0 = y_min - pad * 0.4;
+            const double lim_y1 = y_max + pad;
+            const bool bounds_changed = (last_b != B || std::abs(last_ymin - lim_y0) > 1e-6 || std::abs(last_ymax - lim_y1) > 1e-6);
+            last_b = B; last_ymin = lim_y0; last_ymax = lim_y1;
+            const ImPlotCond lim_cond = bounds_changed ? ImPlotCond_Always : ImPlotCond_Once;
+
             ImPlot::SetupAxes("Variance Bridge", "Operating Profit ($M)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
-            ImPlot::SetupAxisLimits(ImAxis_X1, -0.65, static_cast<double>(B) - 0.35, ImPlotCond_Always);
-            ImPlot::SetupAxisLimits(ImAxis_Y1, y_min - pad * 0.4, y_max + pad, ImPlotCond_Always);
+            ImPlot::SetupAxisLimits(ImAxis_X1, -0.65, static_cast<double>(B) - 0.35, lim_cond);
+            ImPlot::SetupAxisLimits(ImAxis_Y1, lim_y0, lim_y1, lim_cond);
             ImPlot::SetupAxisTicks(ImAxis_X1, ticks.data(), static_cast<int>(B), labels.data());
 
             ImDrawList* dl = ImPlot::GetPlotDrawList();
@@ -428,9 +436,9 @@ void drawFpaWaterfallAndSaasTab(const AppState& state) {
     if (side_by_side) ImGui::SameLine(0.0f, gap);
 
     // 2. Break-Even Cost-Volume-Profit Chart
-    if (be.ok && ImPlot::BeginPlot("Break-Even Analysis (Revenue vs Total Cost)",
+    if (be.ok && beginInteractivePlot("Break-Even Analysis (Revenue vs Total Cost)",
                                    ImVec2(right_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Units Sold", "Dollars ($)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Units Sold", "Dollars ($)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         const int K = static_cast<int>(be.curve_units.size());
         ImPlot::PlotLine("Total Revenue", be.curve_units.data(), be.curve_revenue.data(), K,
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::MintTeal, ImPlotProp_LineWeight, lw));
@@ -471,18 +479,21 @@ void drawFpaWaterfallAndSaasTab(const AppState& state) {
 
         char buf1[64], buf2[64];
         std::snprintf(buf1, sizeof(buf1), "%s (YoY %+.1f%%)", fmtUsd(saas.arr, 0).c_str(), saas.arr_yoy_growth_pct);
-        std::snprintf(buf2, sizeof(buf2), "%.0f units (%s)", be.breakeven_units, fmtUsd(be.breakeven_revenue, 0).c_str());
-        row4("ARR & Growth", buf1, ThemePalette::Cobalt, "Break-Even Volume", buf2, ThemePalette::Amber);
+        if (be.ok) std::snprintf(buf2, sizeof(buf2), "%.0f units (%s)", be.breakeven_units, fmtUsd(be.breakeven_revenue, 0).c_str());
+        else std::snprintf(buf2, sizeof(buf2), "N/A (Price <= Var Cost)");
+        row4("ARR & Growth", buf1, ThemePalette::Cobalt, "Break-Even Volume", buf2, be.ok ? ThemePalette::Amber : ThemePalette::CoralRose);
 
         std::snprintf(buf1, sizeof(buf1), "%.2fx  (LTV %s / CAC %s)", saas.ltv_to_cac, fmtUsd(saas.ltv, 0).c_str(), fmtUsd(saas.cac, 0).c_str());
-        std::snprintf(buf2, sizeof(buf2), "%.1f%% ($%.2f/unit)", be.contribution_margin_ratio * 100.0, be.contribution_margin_unit);
+        if (be.ok) std::snprintf(buf2, sizeof(buf2), "%.1f%% ($%.2f/unit)", be.contribution_margin_ratio * 100.0, be.contribution_margin_unit);
+        else std::snprintf(buf2, sizeof(buf2), "N/A");
         row4("LTV / CAC Ratio", buf1, saas.ltv_to_cac >= 3.0 ? ThemePalette::MintTeal : ThemePalette::Amber,
-             "Contribution Margin", buf2, ThemePalette::TextPrimary);
+             "Contribution Margin", buf2, be.ok ? ThemePalette::TextPrimary : ThemePalette::TextMuted);
 
         std::snprintf(buf1, sizeof(buf1), "%.1f months (Life %.1fm)", saas.cac_payback_months, saas.customer_lifetime_months);
-        std::snprintf(buf2, sizeof(buf2), "%+.1f%% (DOL %.2fx)", be.margin_of_safety_pct, be.degree_of_operating_leverage);
+        if (be.ok) std::snprintf(buf2, sizeof(buf2), "%+.1f%% (DOL %.2fx)", be.margin_of_safety_pct, be.degree_of_operating_leverage);
+        else std::snprintf(buf2, sizeof(buf2), "N/A");
         row4("CAC Payback", buf1, saas.cac_payback_months <= 12.0 ? ThemePalette::MintTeal : ThemePalette::Amber,
-             "Margin of Safety", buf2, be.margin_of_safety_pct > 0.0 ? ThemePalette::MintTeal : ThemePalette::CoralRose);
+             "Margin of Safety", buf2, be.ok ? (be.margin_of_safety_pct > 0.0 ? ThemePalette::MintTeal : ThemePalette::CoralRose) : ThemePalette::TextMuted);
 
         if (saas.cash_generative) std::snprintf(buf1, sizeof(buf1), "Cash Generative (%s/mo)", fmtUsd(-saas.monthly_net_burn, 0).c_str());
         else std::snprintf(buf1, sizeof(buf1), "%.1f mo (Burn %s/mo)", saas.runway_months, fmtUsd(saas.monthly_net_burn, 0).c_str());
@@ -491,9 +502,10 @@ void drawFpaWaterfallAndSaasTab(const AppState& state) {
              "EBIT Variance", buf2, wf.total_variance >= 0.0 ? ThemePalette::MintTeal : ThemePalette::CoralRose);
 
         std::snprintf(buf1, sizeof(buf1), "%.1f%%  (Magic #: %.2f)", saas.rule_of_40, saas.magic_number);
-        std::snprintf(buf2, sizeof(buf2), "%s", fmtUsd(be.current_operating_profit, 0).c_str());
+        if (be.ok) std::snprintf(buf2, sizeof(buf2), "%s", fmtUsd(be.current_operating_profit, 0).c_str());
+        else std::snprintf(buf2, sizeof(buf2), "N/A");
         row4("Rule of 40", buf1, saas.rule_of_40 >= 40.0 ? ThemePalette::MintTeal : ThemePalette::Amber,
-             "Current Operating Profit", buf2, be.current_operating_profit >= 0.0 ? ThemePalette::MintTeal : ThemePalette::CoralRose);
+             "Current Operating Profit", buf2, be.ok ? (be.current_operating_profit >= 0.0 ? ThemePalette::MintTeal : ThemePalette::CoralRose) : ThemePalette::TextMuted);
 
         ImGui::EndTable();
     }

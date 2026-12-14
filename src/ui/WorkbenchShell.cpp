@@ -52,6 +52,8 @@ void drawToastOverlay(const AppState& state, float viewport_width, float viewpor
 } // namespace
 
 void drawWorkbenchShell(AppState& state, float viewport_width, float viewport_height) {
+    if (viewport_width < dp(60.0f) || viewport_height < dp(60.0f)) return;
+
     const float top_h = drawTopCommandBar(state, viewport_width);
     const float body_y = top_h;
     const float body_h = std::max(dp(100.0f), viewport_height - body_y);
@@ -67,41 +69,46 @@ void drawWorkbenchShell(AppState& state, float viewport_width, float viewport_he
         right_w *= ratio;
     }
 
-    const float center_x = left_w;
-    const float center_w = std::max(dp(260.0f), viewport_width - left_w - right_w);
+    const bool show_left = state.left_panel_open && left_w >= dp(80.0f);
+    const bool show_right = state.right_panel_open && right_w >= dp(80.0f);
+    if (!show_left) left_w = 0.0f;
+    if (!show_right) right_w = 0.0f;
 
-    if (state.left_panel_open) {
+    const float center_x = left_w;
+    const float center_w = std::max(dp(120.0f), viewport_width - left_w - right_w);
+
+    if (show_left) {
         drawDataInspector(state, 0.0f, body_y, left_w, body_h);
     }
 
     switch (state.active_tab) {
         case WorkspaceTab::DataEtl:
             drawDataEtlCenterWorkspace(state, center_x, body_y, center_w, body_h);
-            if (state.right_panel_open) drawDataEtlRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+            if (show_right) drawDataEtlRightPanel(state, center_x + center_w, body_y, right_w, body_h);
             break;
         case WorkspaceTab::ForecastLab:
             drawForecastLabCenterWorkspace(state, center_x, body_y, center_w, body_h);
-            if (state.right_panel_open) drawForecastLabRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+            if (show_right) drawForecastLabRightPanel(state, center_x + center_w, body_y, right_w, body_h);
             break;
         case WorkspaceTab::RiskFactors:
             drawRiskFactorsCenterWorkspace(state, center_x, body_y, center_w, body_h);
-            if (state.right_panel_open) drawRiskFactorsRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+            if (show_right) drawRiskFactorsRightPanel(state, center_x + center_w, body_y, right_w, body_h);
             break;
         case WorkspaceTab::PortfolioStatArb:
             drawPortfolioStatArbCenterWorkspace(state, center_x, body_y, center_w, body_h);
-            if (state.right_panel_open) drawPortfolioStatArbRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+            if (show_right) drawPortfolioStatArbRightPanel(state, center_x + center_w, body_y, right_w, body_h);
             break;
         case WorkspaceTab::CorporateDcf:
             drawCorporateDcfCenterWorkspace(state, center_x, body_y, center_w, body_h);
-            if (state.right_panel_open) drawCorporateDcfRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+            if (show_right) drawCorporateDcfRightPanel(state, center_x + center_w, body_y, right_w, body_h);
             break;
         case WorkspaceTab::DerivativesRates:
             drawDerivativesRatesCenterWorkspace(state, center_x, body_y, center_w, body_h);
-            if (state.right_panel_open) drawDerivativesRatesRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+            if (show_right) drawDerivativesRatesRightPanel(state, center_x + center_w, body_y, right_w, body_h);
             break;
         case WorkspaceTab::SignalsBacktest:
             drawSignalsBacktestCenterWorkspace(state, center_x, body_y, center_w, body_h);
-            if (state.right_panel_open) drawSignalsBacktestRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+            if (show_right) drawSignalsBacktestRightPanel(state, center_x + center_w, body_y, right_w, body_h);
             break;
     }
 

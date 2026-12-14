@@ -61,10 +61,10 @@ void drawPerformanceDrawdownTab(const AppState& state) {
     const float lw = std::max(1.5f, 1.9f * uiScale());
 
     // 1. Cumulative Equity Curve vs Benchmark
-    if (ImPlot::BeginPlot(("Cumulative Growth ($1 Initial)  |  " + rk.target_name).c_str(),
+    if (beginInteractivePlot(("Cumulative Growth ($1 Initial)  |  " + rk.target_name).c_str(),
                           ImVec2(-1.0f, eq_h), ImPlotFlags_Crosshairs)) {
         ImPlot::SetupAxes(rk.has_date_x ? "Date" : "Period", "Wealth ($)",
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (rk.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         if (rk.ret_x.size() == pm.equity_curve.size()) {
@@ -87,9 +87,9 @@ void drawPerformanceDrawdownTab(const AppState& state) {
     }
 
     // 2. Underwater Drawdown Curve
-    if (ImPlot::BeginPlot("Underwater Drawdown (%)", ImVec2(-1.0f, dd_h), ImPlotFlags_Crosshairs)) {
+    if (beginInteractivePlot("Underwater Drawdown (%)", ImVec2(-1.0f, dd_h), ImPlotFlags_Crosshairs)) {
         ImPlot::SetupAxes(rk.has_date_x ? "Date" : "Period", "Drawdown (%)",
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+                          ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (rk.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         if (rk.ret_x.size() == pm.underwater_dd.size()) {
@@ -156,9 +156,9 @@ void drawTailRiskTab(const AppState& state) {
     const float lw = std::max(1.5f, 1.9f * uiScale());
 
     // 1. Loss Distribution Histogram + EVT Generalized Pareto Tail Overlay + 95%/99% VaR Markers
-    if (ImPlot::BeginPlot("Period Loss Distribution (-Return %) & EVT Peaks-Over-Threshold GPD Fit",
+    if (beginInteractivePlot("Period Loss Distribution (-Return %) & EVT Peaks-Over-Threshold GPD Fit",
                           ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Period Loss (%)", "Density", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("Period Loss (%)", "Density", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (!tr.loss_hist_x.empty()) {
             std::vector<double> hx(tr.loss_hist_x.size()), hy(tr.loss_hist_density.size());
             for (size_t i = 0; i < hx.size(); ++i) {
@@ -270,8 +270,8 @@ void drawCrisisStressTab(const AppState& state) {
         labels[i] = crises[i].scenario_name.c_str();
     }
 
-    if (ImPlot::BeginPlot("Historical Crisis Stress Replay - Active Portfolio P&L (%)", ImVec2(-1.0f, plot_h))) {
-        ImPlot::SetupAxes("Crisis Scenario", "Portfolio Shock (%)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("Historical Crisis Stress Replay - Active Portfolio P&L (%)", ImVec2(-1.0f, plot_h))) {
+        ImPlot::SetupAxes("Crisis Scenario", "Portfolio Shock (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         ImPlot::SetupAxisTicks(ImAxis_X1, xs.data(), static_cast<int>(xs.size()), labels.data());
         ImPlotSpec bs;
         bs.FillColor = ThemePalette::CoralRose;
@@ -337,12 +337,12 @@ void drawFactorCapmTab(const AppState& state) {
     const float lw = std::max(1.5f, 1.9f * uiScale());
 
     // Subplot 1: Rolling CAPM Beta & Annualized Alpha
-    if (ImPlot::BeginPlot(("Rolling CAPM Beta & Alpha  (" + std::to_string(capm.window) + "p window vs " +
+    if (beginInteractivePlot(("Rolling CAPM Beta & Alpha  (" + std::to_string(capm.window) + "p window vs " +
                            capm.benchmark_name + ")").c_str(),
                           ImVec2(left_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxis(ImAxis_X1, rk.has_date_x ? "Date" : "Period", ImPlotAxisFlags_AutoFit);
-        ImPlot::SetupAxis(ImAxis_Y1, "Rolling Beta", ImPlotAxisFlags_AutoFit);
-        ImPlot::SetupAxis(ImAxis_Y2, "Rolling Ann. Alpha (%)", ImPlotAxisFlags_AutoFit | ImPlotAxisFlags_Opposite);
+        ImPlot::SetupAxis(ImAxis_X1, rk.has_date_x ? "Date" : "Period", ImPlotAxisFlags_None);
+        ImPlot::SetupAxis(ImAxis_Y1, "Rolling Beta", ImPlotAxisFlags_None);
+        ImPlot::SetupAxis(ImAxis_Y2, "Rolling Ann. Alpha (%)", ImPlotAxisFlags_Opposite);
         if (rk.has_date_x) ImPlot::SetupAxisScale(ImAxis_X1, ImPlotScale_Time);
 
         if (capm.ok && !capm.rolling_indices.empty()) {
@@ -370,8 +370,8 @@ void drawFactorCapmTab(const AppState& state) {
     if (side_by_side) ImGui::SameLine(0.0f, gap);
 
     // Subplot 2: Multi-Factor Return Attribution Bar Breakdown
-    if (ImPlot::BeginPlot("Annualized Return Attribution (Alpha + Factors, %)", ImVec2(right_w, plot_h))) {
-        ImPlot::SetupAxes("Factor", "Ann. Contrib (%)", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+    if (beginInteractivePlot("Annualized Return Attribution (Alpha + Factors, %)", ImVec2(right_w, plot_h))) {
+        ImPlot::SetupAxes("Factor", "Ann. Contrib (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         if (fr.ok && !fr.coefs.empty()) {
             std::vector<double> xs(fr.coefs.size()), vals(fr.coefs.size());
             std::vector<const char*> labels(fr.coefs.size());
@@ -431,7 +431,8 @@ void drawFactorCapmTab(const AppState& state) {
 } // namespace
 
 void drawRiskFactorsCenterWorkspace(AppState& state, float x, float y, float width, float height) {
-    if (state.risk.fitted_pipeline_gen != state.pipeline_generation &&
+    if ((state.risk.attempted_pipeline_gen != state.pipeline_generation ||
+         state.risk.attempted_series_name != state.selected_series_name) &&
         !state.working_table.empty() && !state.worker.status().busy) {
         state.runRiskAndFactorsAsync();
     }
@@ -573,9 +574,14 @@ void drawRiskFactorsRightPanel(AppState& state, float x, float y, float width, f
             ImGui::TextUnformatted("Benchmark Column");
             ImGui::PopStyleColor();
             ImGui::SetNextItemWidth(-1.0f);
+            const int active_tgt_idx = state.activeSeriesColumnIndex();
+            const std::string active_tgt_name = (active_tgt_idx >= 0)
+                                                    ? state.working_table.columns[static_cast<size_t>(active_tgt_idx)].name
+                                                    : state.selected_series_name;
             if (ImGui::BeginCombo("##BenchCol", rk.benchmark_col_name.c_str())) {
                 for (int ci : num_cols) {
                     const auto& cname = state.working_table.columns[static_cast<size_t>(ci)].name;
+                    if (cname == active_tgt_name) continue;
                     if (ImGui::Selectable(cname.c_str(), cname == rk.benchmark_col_name)) {
                         rk.benchmark_col_name = cname;
                         state.runRiskAndFactorsAsync();

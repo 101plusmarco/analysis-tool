@@ -85,7 +85,10 @@ EvtGpdFit fitGpdPotMle(const std::vector<double>& sorted_losses_asc) {
 
     // Method-of-moments initial guess for GPD (xi, log(beta))
     const double init_xi = std::clamp(0.5 * (1.0 - (exc_mean * exc_mean) / std::max(exc_var, 1e-18)), -0.35, 0.45);
-    const double init_beta = std::max(exc_mean * (1.0 - init_xi), 1e-9);
+    double init_beta = std::max(exc_mean * (1.0 - init_xi), 1e-9);
+    if (init_xi < 0.0) {
+        init_beta = std::max(init_beta, -init_xi * exc_max * 1.05);
+    }
 
     auto negLogLik = [&](const std::vector<double>& p) -> double {
         const double xi = p[0];
@@ -121,18 +124,19 @@ VarCvarEstimate evalEvtGpdVarCvar(const EvtGpdFit& fit, double conf) {
 
     const double tail_p = 1.0 - conf;
     const double p_u = static_cast<double>(fit.n_exceedances) / static_cast<double>(fit.n_total);
-    const double ratio = std::max(p_u / std::max(tail_p, 1e-9), 1e-6);
+    const double ratio = std::max(p_u / std::max(tail_p, 1e-9), 1.0);
 
     double var_val = 0.0;
     if (std::abs(fit.shape_xi) < 1e-5) {
         var_val = fit.threshold_u + fit.scale_beta * std::log(ratio);
-        out.cvar_loss = var_val + fit.scale_beta;
+        out.var_loss = std::max(0.0, var_val);
+        out.cvar_loss = out.var_loss + fit.scale_beta;
     } else {
         var_val = fit.threshold_u + (fit.scale_beta / fit.shape_xi) * (std::pow(ratio, fit.shape_xi) - 1.0);
+        out.var_loss = std::max(0.0, var_val);
         const double denom = std::max(1.0 - fit.shape_xi, 0.05);
-        out.cvar_loss = (var_val + fit.scale_beta - fit.shape_xi * fit.threshold_u) / denom;
+        out.cvar_loss = (out.var_loss + fit.scale_beta - fit.shape_xi * fit.threshold_u) / denom;
     }
-    out.var_loss = std::max(0.0, var_val);
     out.cvar_loss = std::max(out.var_loss, out.cvar_loss);
     return out;
 }
@@ -211,7 +215,10 @@ PerformanceMetrics computePerformanceTearsheet(
     pm.risk_free_annual = risk_free_annual;
     const size_t n = returns.size();
     pm.n_periods = n;
-    if (n < 3) return pm;
+    if (n < 3 || !std::isfinite(risk_free_annual)) return pm;
+    for (double r : returns) {
+        if (!std::isfinite(r)) return pm;
+    }
 
     const double rf_per = risk_free_annual / pm.periods_per_year;
     const double nd = static_cast<double>(n);
@@ -268,8 +275,8 @@ PerformanceMetrics computePerformanceTearsheet(
         else omega_loss += -ex;
     }
     var_r /= static_cast<double>(n - 1);
-    const double sd_per = std::sqrt(std::max(var_r, 1e-18));
-    const double down_per = std::sqrt(std::max(down_sq / nd, 1e-18));
+    const double sd_per = std::sqrt(std::max(var_r, 0.0));
+    const double down_per = std::sqrt(std::max(down_sq / nd, 0.0));
 
     pm.ann_volatility = sd_per * std::sqrt(pm.periods_per_year);
     pm.downside_deviation = down_per * std::sqrt(pm.periods_per_year);
@@ -324,7 +331,16 @@ PerformanceMetrics computePerformanceTearsheet(
     if (pm.top_drawdowns.size() > 5) pm.top_drawdowns.resize(5);
 
     // Benchmark-relative metrics (Treynor, Information Ratio, Upside/Downside Capture)
-    if (benchmark_returns.size() == n) {
+    bool bench_valid = (benchmark_returns.size() == n);
+    if (bench_valid) {
+        for (double br : benchmark_returns) {
+            if (!std::isfinite(br)) {
+                bench_valid = false;
+                break;
+            }
+        }
+    }
+    if (bench_valid) {
         pm.benchmark_curve.resize(n);
         double bw = 1.0;
         double b_mean = 0.0;

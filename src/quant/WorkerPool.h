@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -22,6 +23,7 @@ struct JobHandle {
     std::string error;
 
     void setProgress(float p) noexcept {
+        if (!std::isfinite(p)) return;
         if (p < 0.0f) p = 0.0f;
         if (p > 1.0f) p = 1.0f;
         progress.store(p, std::memory_order_relaxed);

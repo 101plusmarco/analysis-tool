@@ -114,14 +114,19 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
         const float right_margin = dp(12.0f);
         const float toggles_start_x = viewport_width - toggles_w - right_margin;
 
-        const std::string source_badge = "Drop .xlsx/.csv/.json  |  " + state.workbook.source_name;
-        const float badge_w = ImGui::CalcTextSize(source_badge.c_str()).x;
+        const char* drop_hint = "Drop .xlsx/.csv/.json  |  ";
+        const std::string& src_name = state.workbook.source_name;
+        const float badge_w = ImGui::CalcTextSize(drop_hint).x + ImGui::CalcTextSize(src_name.c_str()).x;
         const float after_buttons_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + dp(16.0f);
         const float badge_x = toggles_start_x - badge_w - dp(16.0f);
         if (badge_x > after_buttons_x) {
             ImGui::SameLine(badge_x);
             ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextMuted);
-            ImGui::TextUnformatted(source_badge.c_str());
+            ImGui::TextUnformatted(drop_hint);
+            ImGui::PopStyleColor();
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextPrimary);
+            ImGui::TextUnformatted(src_name.c_str());
             ImGui::PopStyleColor();
         }
 

@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <filesystem>
+#include <unordered_map>
 #include <vector>
 
 namespace fiskal::ui {
@@ -13,6 +16,8 @@ Fonts g_fonts;
 float g_ui_scale = 1.0f;
 bool g_colormap_initialized = false;
 ImPlotColormap g_quant_colormap = 0;
+uint64_t g_plot_fit_epoch = 1;
+std::unordered_map<ImGuiID, uint64_t> g_plot_seen_epoch;
 
 std::string findFirstExistingFont(const std::vector<std::string>& candidates) {
     for (const auto& path : candidates) {
@@ -35,6 +40,90 @@ float uiScale() noexcept {
 
 float dp(float logical_px) noexcept {
     return std::round(logical_px * g_ui_scale);
+}
+
+void notifyPlotsDataChanged() noexcept {
+    ++g_plot_fit_epoch;
+}
+
+uint64_t plotsDataEpoch() noexcept {
+    return g_plot_fit_epoch;
+}
+
+int formatAxisCompact(double value, char* buff, int size, void* /*user_data*/) {
+    if (!buff || size <= 0) return 0;
+    if (!std::isfinite(value)) return std::snprintf(buff, static_cast<size_t>(size), "N/A");
+    const double av = std::abs(value);
+    if (av < 1e-12) return std::snprintf(buff, static_cast<size_t>(size), "0");
+
+    auto fmtScaled = [&](double scaled, const char* suffix) {
+        const double as = std::abs(scaled);
+        int prec = (as >= 100.0) ? 0 : (as >= 10.0 ? 1 : 2);
+        char tmp[64];
+        std::snprintf(tmp, sizeof(tmp), "%.*f", prec, scaled);
+        // Trim redundant trailing zeros after decimal point (e.g. 2.00M -> 2.0M or 2M)
+        if (prec > 0) {
+            std::string s(tmp);
+            const size_t dot = s.find('.');
+            if (dot != std::string::npos) {
+                while (s.size() > dot + 2 && s.back() == '0') s.pop_back();
+                if (s.size() == dot + 2 && s.back() == '0' && as >= 10.0) s.erase(dot);
+            }
+            return std::snprintf(buff, static_cast<size_t>(size), "%s%s", s.c_str(), suffix);
+        }
+        return std::snprintf(buff, static_cast<size_t>(size), "%s%s", tmp, suffix);
+    };
+
+    if (av >= 1e12) return fmtScaled(value / 1e12, "T");
+    if (av >= 1e9)  return fmtScaled(value / 1e9,  "B");
+    if (av >= 1e6)  return fmtScaled(value / 1e6,  "M");
+    if (av >= 1e4)  return fmtScaled(value / 1e3,  "K");
+    if (av >= 1e3)  return fmtScaled(value / 1e3,  "K");
+    if (av >= 100.0) return std::snprintf(buff, static_cast<size_t>(size), "%.0f", value);
+    if (av >= 1.0)   return std::snprintf(buff, static_cast<size_t>(size), "%.2f", value);
+    if (av >= 0.01)  return std::snprintf(buff, static_cast<size_t>(size), "%.3f", value);
+    return std::snprintf(buff, static_cast<size_t>(size), "%.4f", value);
+}
+
+std::string formatFinancialNumber(double value, double magnitude_ref) {
+    if (!std::isfinite(value)) return "N/A";
+    const double ref = (magnitude_ref > 0.0 && std::isfinite(magnitude_ref)) ? magnitude_ref : std::abs(value);
+    const int prec = (ref >= 100.0) ? 2 : (ref >= 1.0 ? 3 : 4);
+
+    char raw[96];
+    std::snprintf(raw, sizeof(raw), "%.*f", prec, std::abs(value));
+    std::string s(raw);
+
+    const size_t dot = s.find('.');
+    const std::string int_part = (dot == std::string::npos) ? s : s.substr(0, dot);
+    const std::string frac_part = (dot == std::string::npos) ? std::string() : s.substr(dot);
+
+    std::string grouped;
+    grouped.reserve(int_part.size() + int_part.size() / 3 + frac_part.size() + 2);
+    if (value < 0.0 && !(int_part == "0" && (frac_part.empty() || frac_part.find_first_not_of(".0") == std::string::npos))) {
+        grouped.push_back('-');
+    }
+    const size_t len = int_part.size();
+    for (size_t i = 0; i < len; ++i) {
+        if (i > 0 && (len - i) % 3 == 0) grouped.push_back(',');
+        grouped.push_back(int_part[i]);
+    }
+    grouped += frac_part;
+    return grouped;
+}
+
+bool beginInteractivePlot(const char* title_id, const ImVec2& size, ImPlotFlags flags, bool fit_y) {
+    const ImGuiID id = ImGui::GetID(title_id);
+    auto& seen = g_plot_seen_epoch[id];
+    if (seen != g_plot_fit_epoch) {
+        if (fit_y) {
+            ImPlot::SetNextAxesToFit();
+        } else {
+            ImPlot::SetNextAxisToFit(ImAxis_X1);
+        }
+        seen = g_plot_fit_epoch;
+    }
+    return ImPlot::BeginPlot(title_id, size, flags);
 }
 
 void loadObsidianFonts() {
@@ -209,9 +298,10 @@ void drawSectionHeader(const char* title, const char* right_hint) {
     ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
     ImGui::TextUnformatted(title);
     if (right_hint && right_hint[0] != '\0') {
+        const float title_end_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + ImGui::GetScrollX();
         const float hint_w = ImGui::CalcTextSize(right_hint).x;
-        const float avail = ImGui::GetContentRegionAvail().x;
-        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + dp(8.0f), ImGui::GetCursorPosX() + avail - hint_w));
+        const float right_edge = ImGui::GetWindowContentRegionMax().x;
+        ImGui::SameLine(std::max(title_end_x + dp(8.0f), right_edge - hint_w));
         ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextMuted);
         ImGui::TextUnformatted(right_hint);
         ImGui::PopStyleColor();
@@ -267,26 +357,39 @@ void drawKpiCard(const char* id,
         ImGui::TextUnformatted(label);
         ImGui::PopStyleColor();
 
-        // Step down from mono_kpi to mono_regular when KPI value is wider than the card
+        // Step down font size cleanly (mono_kpi -> mono_regular -> proportional scale) so long names never clip
         ImFont* val_font = appFonts().mono_kpi;
+        float val_scale = 1.0f;
         if (val_font) {
             ImGui::PushFont(val_font);
             const float val_w = ImGui::CalcTextSize(value.c_str()).x;
             ImGui::PopFont();
             if (val_w > inner_w && appFonts().mono_regular) {
                 val_font = appFonts().mono_regular;
+                ImGui::PushFont(val_font);
+                const float reg_w = ImGui::CalcTextSize(value.c_str()).x;
+                ImGui::PopFont();
+                if (reg_w > inner_w && reg_w > 1.0f) {
+                    val_scale = std::clamp(inner_w / reg_w, 0.72f, 1.0f);
+                }
             }
         }
         if (val_font) ImGui::PushFont(val_font);
+        if (val_scale < 0.999f) ImGui::SetWindowFontScale(val_scale);
         ImGui::PushStyleColor(ImGuiCol_Text, accent_color);
         ImGui::TextUnformatted(value.c_str());
         ImGui::PopStyleColor();
+        if (val_scale < 0.999f) ImGui::SetWindowFontScale(1.0f);
         if (val_font) ImGui::PopFont();
 
         if (!subtext.empty()) {
+            const float sub_w = ImGui::CalcTextSize(subtext.c_str()).x;
+            const float sub_scale = (sub_w > inner_w && sub_w > 1.0f) ? std::clamp(inner_w / sub_w, 0.78f, 1.0f) : 1.0f;
+            if (sub_scale < 0.999f) ImGui::SetWindowFontScale(sub_scale);
             ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextMuted);
             ImGui::TextUnformatted(subtext.c_str());
             ImGui::PopStyleColor();
+            if (sub_scale < 0.999f) ImGui::SetWindowFontScale(1.0f);
         }
     }
     ImGui::EndChild();

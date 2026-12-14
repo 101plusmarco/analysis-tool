@@ -143,12 +143,22 @@ int main() {
         if (!state.pending_png_export_path.empty()) {
             const std::string out_path = state.pending_png_export_path;
             state.pending_png_export_path.clear();
-            const auto parent = std::filesystem::path(out_path).parent_path();
-            if (!parent.empty() && !std::filesystem::exists(parent)) {
-                std::filesystem::create_directories(parent);
+            const std::filesystem::path p(out_path);
+            const auto parent = p.parent_path();
+            std::error_code ec;
+            if (!parent.empty() && !std::filesystem::exists(parent, ec)) {
+                std::filesystem::create_directories(parent, ec);
             }
-            TakeScreenshot(out_path.c_str());
-            state.setToast("Saved PNG snapshot to " + std::filesystem::path(out_path).filename().string(), false);
+            if (ec) {
+                state.setToast("Failed to create export directory: " + ec.message(), true, 6.0f);
+            } else {
+                TakeScreenshot(out_path.c_str());
+                if (std::filesystem::is_regular_file(p, ec) && !ec) {
+                    state.setToast("Saved PNG snapshot to " + p.filename().string(), false);
+                } else {
+                    state.setToast("Failed to save PNG snapshot to " + out_path, true, 6.0f);
+                }
+            }
         }
     }
 

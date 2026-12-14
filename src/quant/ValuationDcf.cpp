@@ -135,11 +135,18 @@ DcfSensitivityGrid computeDcfSensitivityGrid(const DcfAssumptions& a,
     grid.term_growth_axis.resize(static_cast<size_t>(G));
     grid.implied_prices.resize(static_cast<size_t>(G * G), 0.0);
 
+    if (!std::isfinite(a.base_revenue) || !std::isfinite(a.diluted_shares) ||
+        !std::isfinite(base_wacc.wacc) || !std::isfinite(a.terminal_growth) ||
+        a.base_revenue <= 0.0 || a.diluted_shares <= 0.0) {
+        return grid;
+    }
+
     for (int i = 0; i < G; ++i) {
         grid.wacc_axis[static_cast<size_t>(i)] = std::max(0.03, base_wacc.wacc + static_cast<double>(i - half) * wacc_step);
         grid.term_growth_axis[static_cast<size_t>(i)] = std::clamp(a.terminal_growth + static_cast<double>(i - half) * g_step, -0.01, 0.08);
     }
 
+    bool any_ok = false;
     for (int r = 0; r < G; ++r) {
         WaccResult wr = base_wacc;
         wr.wacc = grid.wacc_axis[static_cast<size_t>(r)];
@@ -147,12 +154,21 @@ DcfSensitivityGrid computeDcfSensitivityGrid(const DcfAssumptions& a,
             DcfAssumptions ac = a;
             ac.terminal_growth = grid.term_growth_axis[static_cast<size_t>(c)];
             ac.terminal_weight_gordon = 1.0; // Pure Gordon sensitivity shows exact WACC vs g curvature
+            if (wr.wacc <= ac.terminal_growth + 1e-4) {
+                grid.implied_prices[static_cast<size_t>(r * G + c)] = std::numeric_limits<double>::quiet_NaN();
+                continue;
+            }
             const auto val = runDcfValuation(ac, wr);
-            grid.implied_prices[static_cast<size_t>(r * G + c)] = val.ok ? val.implied_price_gordon : 0.0;
+            if (val.ok) {
+                any_ok = true;
+                grid.implied_prices[static_cast<size_t>(r * G + c)] = val.implied_price_gordon;
+            } else {
+                grid.implied_prices[static_cast<size_t>(r * G + c)] = std::numeric_limits<double>::quiet_NaN();
+            }
         }
     }
 
-    grid.ok = true;
+    grid.ok = any_ok;
     return grid;
 }
 

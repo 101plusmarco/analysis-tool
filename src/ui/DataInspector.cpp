@@ -180,22 +180,48 @@ void drawDataInspector(AppState& state, float x, float y, float width, float hei
         ImGui::Spacing();
         ImGui::Spacing();
 
-        // 3. Dataset Health Summary
+        // 3. Dataset Health Summary (crisp 2-column key-value grid)
         const auto& h = state.health_report;
         drawSectionHeader("DATASET HEALTH");
-        if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
-        ImGui::Text("Shape:    %zu x %zu", h.row_count, h.col_count);
-        ImGui::Text("Freq:     %s", h.inferred_frequency.c_str());
-        if (!h.date_start.empty()) {
-            ImGui::Text("Span:     %s .. %s", h.date_start.c_str(), h.date_end.c_str());
+        if (ImGui::BeginTable("##DatasetHealthTbl", 2,
+                              ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, dp(64.0f));
+            ImGui::TableSetupColumn("Val", ImGuiTableColumnFlags_WidthStretch);
+
+            auto healthRow = [](const char* k, const std::string& v, const ImVec4* vcol = nullptr) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextSecondary);
+                ImGui::TextUnformatted(k);
+                ImGui::PopStyleColor();
+
+                ImGui::TableSetColumnIndex(1);
+                if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+                if (vcol) ImGui::PushStyleColor(ImGuiCol_Text, *vcol);
+                const float tw = ImGui::CalcTextSize(v.c_str()).x;
+                const float av = ImGui::GetContentRegionAvail().x;
+                if (av > tw) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + av - tw);
+                ImGui::TextUnformatted(v.c_str());
+                if (vcol) ImGui::PopStyleColor();
+                if (appFonts().mono_regular) ImGui::PopFont();
+            };
+
+            healthRow("Shape", std::to_string(h.row_count) + " x " + std::to_string(h.col_count));
+            healthRow("Freq", h.inferred_frequency);
+            if (!h.date_start.empty()) {
+                healthRow("Span", h.date_start + " .. " + h.date_end);
+            }
+            char miss_buf[64];
+            std::snprintf(miss_buf, sizeof(miss_buf), "%zu (%.1f%% ok)", h.missing_cells, h.completeness_pct);
+            const ImVec4 comp_col = (h.completeness_pct >= 99.0) ? ThemePalette::MintTeal : ThemePalette::Amber;
+            healthRow("Missing", miss_buf, &comp_col);
+            if (h.duplicate_timestamps > 0 || h.non_monotonic_dates > 0) {
+                char warn_buf[64];
+                std::snprintf(warn_buf, sizeof(warn_buf), "%zu dup, %zu order", h.duplicate_timestamps, h.non_monotonic_dates);
+                healthRow("Dates", warn_buf, &ThemePalette::CoralRose);
+            }
+            ImGui::EndTable();
         }
-        ImGui::Text("Missing:  %zu cells (%.2f%% ok)", h.missing_cells, h.completeness_pct);
-        if (h.duplicate_timestamps > 0 || h.non_monotonic_dates > 0) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::CoralRose);
-            ImGui::Text("Date Warn: %zu dup, %zu order", h.duplicate_timestamps, h.non_monotonic_dates);
-            ImGui::PopStyleColor();
-        }
-        if (appFonts().mono_regular) ImGui::PopFont();
 
         ImGui::PushStyleColor(ImGuiCol_PlotHistogram,
                               h.completeness_pct >= 99.0 ? ThemePalette::MintTeal : ThemePalette::Amber);
@@ -210,84 +236,89 @@ void drawDataInspector(AppState& state, float x, float y, float width, float hei
         drawSectionHeader("COLUMNS & ROLES",
                           raw_sheet ? (std::to_string(raw_sheet->colCount()) + " cols").c_str() : "0");
 
-        if (raw_sheet && ImGui::BeginChild("##ColumnsScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
-            bool role_changed = false;
-            for (size_t i = 0; i < raw_sheet->columns.size(); ++i) {
-                auto& col = raw_sheet->columns[i];
-                ImGui::PushID(static_cast<int>(i));
+        if (raw_sheet) {
+            if (ImGui::BeginChild("##ColumnsScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
+                bool role_changed = false;
+                for (size_t i = 0; i < raw_sheet->columns.size(); ++i) {
+                    auto& col = raw_sheet->columns[i];
+                    ImGui::PushID(static_cast<int>(i));
 
-                const bool is_selected = (col.name == state.selected_series_name);
-                const ImVec4 type_color = (col.type == data::ColumnType::Date)
-                                              ? ThemePalette::Violet
-                                              : (col.type == data::ColumnType::Numeric
-                                                     ? ThemePalette::Cobalt
-                                                     : ThemePalette::TextMuted);
-                const char* type_tag = (col.type == data::ColumnType::Date)
-                                           ? "DATE"
-                                           : (col.type == data::ColumnType::Numeric ? "NUM" : "TXT");
+                    const bool is_selected = (col.name == state.selected_series_name);
+                    const ImVec4 type_color = (col.type == data::ColumnType::Date)
+                                                  ? ThemePalette::Violet
+                                                  : (col.type == data::ColumnType::Numeric
+                                                         ? ThemePalette::Cobalt
+                                                         : ThemePalette::TextMuted);
+                    const char* type_tag = (col.type == data::ColumnType::Date)
+                                               ? "DATE"
+                                               : (col.type == data::ColumnType::Numeric ? "NUM" : "TXT");
 
-                ImGui::PushStyleColor(ImGuiCol_ChildBg,
-                                      is_selected ? ImVec4(0.114f, 0.165f, 0.255f, 1.0f) : ThemePalette::CanvasBg);
-                ImGui::PushStyleColor(ImGuiCol_Border,
-                                      is_selected ? ThemePalette::Cobalt : ThemePalette::Hairline);
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(8.0f), dp(6.0f)));
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg,
+                                          is_selected ? ImVec4(0.114f, 0.165f, 0.255f, 1.0f) : ThemePalette::CanvasBg);
+                    ImGui::PushStyleColor(ImGuiCol_Border,
+                                          is_selected ? ThemePalette::Cobalt : ThemePalette::Hairline);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(8.0f), dp(6.0f)));
 
-                const float card_h = ImGui::GetFrameHeightWithSpacing() * 2.0f + dp(10.0f);
-                if (ImGui::BeginChild("##ColCard", ImVec2(-1.0f, card_h), ImGuiChildFlags_Borders,
-                                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-                    drawPillBadge(type_tag, type_color);
-                    ImGui::SameLine(0.0f, dp(6.0f));
-                    if (ImGui::Selectable(col.name.c_str(), is_selected, ImGuiSelectableFlags_None, ImVec2(0.0f, ImGui::GetTextLineHeight() + dp(3.0f)))) {
-                        if (col.type == data::ColumnType::Numeric) {
-                            state.selected_series_name = col.name;
-                        }
-                    }
-
-                    const size_t miss = col.missingCount();
-                    if (miss > 0) {
-                        ImGui::SameLine();
-                        ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::CoralRose);
-                        ImGui::Text("(%zu NA)", miss);
-                        ImGui::PopStyleColor();
-                    }
-
-                    ImGui::SetNextItemWidth(-1.0f);
-                    if (ImGui::BeginCombo("##Role", data::columnRoleLabel(col.role))) {
-                        static constexpr data::ColumnRole kRoles[] = {
-                            data::ColumnRole::DateX,
-                            data::ColumnRole::Target,
-                            data::ColumnRole::Feature,
-                            data::ColumnRole::StatementLineItem,
-                            data::ColumnRole::None
-                        };
-                        for (auto r : kRoles) {
-                            if (ImGui::Selectable(data::columnRoleLabel(r), col.role == r)) {
-                                // Enforce single Date/X or single Target for clarity
-                                if (r == data::ColumnRole::Target) {
-                                    for (auto& other : raw_sheet->columns) {
-                                        if (other.role == data::ColumnRole::Target) other.role = data::ColumnRole::Feature;
-                                    }
-                                    state.selected_series_name = col.name;
-                                } else if (r == data::ColumnRole::DateX) {
-                                    for (auto& other : raw_sheet->columns) {
-                                        if (other.role == data::ColumnRole::DateX) other.role = data::ColumnRole::None;
-                                    }
-                                }
-                                col.role = r;
-                                role_changed = true;
+                    const float card_h = ImGui::GetFrameHeightWithSpacing() * 2.0f + dp(10.0f);
+                    if (ImGui::BeginChild("##ColCard", ImVec2(-1.0f, card_h), ImGuiChildFlags_Borders,
+                                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                        drawPillBadge(type_tag, type_color);
+                        ImGui::SameLine(0.0f, dp(6.0f));
+                        if (ImGui::Selectable(col.name.c_str(), is_selected, ImGuiSelectableFlags_None, ImVec2(0.0f, ImGui::GetTextLineHeight() + dp(3.0f)))) {
+                            if (col.type == data::ColumnType::Numeric) {
+                                state.selected_series_name = col.name;
+                                notifyPlotsDataChanged();
                             }
                         }
-                        ImGui::EndCombo();
-                    }
-                }
-                ImGui::EndChild();
-                ImGui::PopStyleVar();
-                ImGui::PopStyleColor(2);
-                ImGui::PopID();
-            }
 
-            if (role_changed) {
-                state.rebuildWorkingTableAsync();
+                        const size_t miss = (i < state.raw_col_missing_counts.size())
+                                                ? state.raw_col_missing_counts[i]
+                                                : 0;
+                        if (miss > 0) {
+                            ImGui::SameLine();
+                            ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::CoralRose);
+                            ImGui::Text("(%zu NA)", miss);
+                            ImGui::PopStyleColor();
+                        }
+
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::BeginCombo("##Role", data::columnRoleLabel(col.role))) {
+                            static constexpr data::ColumnRole kRoles[] = {
+                                data::ColumnRole::DateX,
+                                data::ColumnRole::Target,
+                                data::ColumnRole::Feature,
+                                data::ColumnRole::StatementLineItem,
+                                data::ColumnRole::None
+                            };
+                            for (auto r : kRoles) {
+                                if (ImGui::Selectable(data::columnRoleLabel(r), col.role == r)) {
+                                    // Enforce single Date/X or single Target for clarity
+                                    if (r == data::ColumnRole::Target) {
+                                        for (auto& other : raw_sheet->columns) {
+                                            if (other.role == data::ColumnRole::Target) other.role = data::ColumnRole::Feature;
+                                        }
+                                        state.selected_series_name = col.name;
+                                    } else if (r == data::ColumnRole::DateX) {
+                                        for (auto& other : raw_sheet->columns) {
+                                            if (other.role == data::ColumnRole::DateX) other.role = data::ColumnRole::None;
+                                        }
+                                    }
+                                    col.role = r;
+                                    role_changed = true;
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor(2);
+                    ImGui::PopID();
+                }
+
+                if (role_changed) {
+                    state.rebuildWorkingTableAsync();
+                }
             }
             ImGui::EndChild();
         }

@@ -15,6 +15,14 @@ WorkerPool::~WorkerPool() {
         if (active_) {
             active_->cancelled.store(true, std::memory_order_relaxed);
         }
+        while (!pending_.empty()) {
+            auto& pj = pending_.front();
+            if (pj.handle) {
+                pj.handle->cancelled.store(true, std::memory_order_relaxed);
+                pj.handle->finished.store(true, std::memory_order_release);
+            }
+            pending_.pop();
+        }
     }
     cv_.notify_all();
     if (worker_.joinable()) {
@@ -42,16 +50,20 @@ void WorkerPool::cancelActive() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (active_) {
         active_->cancelled.store(true, std::memory_order_relaxed);
+    } else if (!pending_.empty() && pending_.front().handle) {
+        pending_.front().handle->cancelled.store(true, std::memory_order_relaxed);
     }
 }
 
 void WorkerPool::pollCompleted() {
-    std::vector<CompletedJob> ready;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ready.swap(completed_);
-    }
-    for (auto& item : ready) {
+    while (true) {
+        CompletedJob item;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (completed_.empty()) return;
+            item = std::move(completed_.front());
+            completed_.erase(completed_.begin());
+        }
         if (item.on_complete) {
             item.on_complete(*item.handle);
         }
@@ -77,7 +89,7 @@ void WorkerPool::workerLoop() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this]() { return stopping_ || !pending_.empty(); });
-            if (stopping_ && pending_.empty()) return;
+            if (stopping_) return;
             job = std::move(pending_.front());
             pending_.pop();
             active_ = job.handle;
