@@ -212,6 +212,15 @@ endif()
 if(WIN32)
     # Windows native file dialog (GetOpenFileName / GetSaveFileName)
     target_link_libraries(fiskals_analysis_tool PRIVATE comdlg32)
+    if(MINGW)
+        # Self-contained portable Windows GUI binary (zero external MinGW runtime DLLs)
+        target_link_options(fiskals_analysis_tool PRIVATE
+            -static
+            -static-libgcc
+            -static-libstdc++
+            $<$<CONFIG:Release>:-mwindows>
+        )
+    endif()
 endif()
 
 # ==============================================================================
