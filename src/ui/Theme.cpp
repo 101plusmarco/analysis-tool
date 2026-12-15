@@ -180,12 +180,12 @@ void applyObsidianTheme(float scale) {
     st.GrabMinSize = 7.0f;
 
     st.WindowRounding = 0.0f;
-    st.ChildRounding = 6.0f;
-    st.FrameRounding = 4.0f;
-    st.PopupRounding = 6.0f;
-    st.ScrollbarRounding = 4.0f;
-    st.GrabRounding = 4.0f;
-    st.TabRounding = 4.0f;
+    st.ChildRounding = 0.0f;
+    st.FrameRounding = 0.0f;
+    st.PopupRounding = 0.0f;
+    st.ScrollbarRounding = 0.0f;
+    st.GrabRounding = 0.0f;
+    st.TabRounding = 0.0f;
 
     st.WindowBorderSize = 1.0f;
     st.ChildBorderSize = 1.0f;
@@ -322,10 +322,8 @@ void drawPillBadge(const char* text, const ImVec4& accent_color) {
     const ImU32 border = ImGui::ColorConvertFloat4ToU32(
         ImVec4(accent_color.x, accent_color.y, accent_color.z, 0.45f));
     const ImU32 fg = ImGui::ColorConvertFloat4ToU32(accent_color);
-    const float rad = dp(3.0f);
-
-    dl->AddRectFilled(pos, end, bg, rad);
-    dl->AddRect(pos, end, border, rad, 0, 1.0f);
+    dl->AddRectFilled(pos, end, bg, 0.0f);
+    dl->AddRect(pos, end, border, 0.0f, 0, 1.0f);
     dl->AddText(ImVec2(pos.x + pad.x, pos.y + pad.y), fg, text);
     ImGui::Dummy(ImVec2(end.x - pos.x, end.y - pos.y));
 }

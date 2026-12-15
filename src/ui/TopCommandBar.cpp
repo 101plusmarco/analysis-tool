@@ -155,7 +155,6 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
         };
 
         const bool compact_tabs = (viewport_width < dp(1040.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, dp(4.0f));
         if (compact_tabs) {
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(dp(6.0f), dp(4.0f)));
         }
@@ -181,7 +180,6 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
         if (compact_tabs) {
             ImGui::PopStyleVar();
         }
-        ImGui::PopStyleVar();
     }
     ImGui::End();
 

@@ -290,9 +290,9 @@ void drawForecastFanTab(AppState& state) {
                     }
                     const float by = p_top.y + dp(6.0f);
                     dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + tsz.x + 2.0f * pad_x, by + tsz.y + 2.0f * pad_y),
-                                      IM_COL32(19, 23, 32, 220), dp(3.0f));
+                                      IM_COL32(19, 23, 32, 220), 0.0f);
                     dl->AddRect(ImVec2(bx, by), ImVec2(bx + tsz.x + 2.0f * pad_x, by + tsz.y + 2.0f * pad_y),
-                                IM_COL32(245, 166, 35, 140), dp(3.0f), 0, 1.0f);
+                                IM_COL32(245, 166, 35, 140), 0.0f, 0, 1.0f);
                     dl->AddText(ImVec2(bx + pad_x, by + pad_y), IM_COL32(245, 166, 35, 235), tag);
                     ImPlot::PopPlotClipRect();
                 }

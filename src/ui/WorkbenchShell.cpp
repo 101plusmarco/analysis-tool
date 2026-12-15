@@ -31,7 +31,6 @@ void drawToastOverlay(const AppState& state, float viewport_width, float viewpor
     const ImVec4 border_col = state.toast_is_error ? ThemePalette::CoralRose : ThemePalette::MintTeal;
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.086f, 0.106f, 0.145f, 0.96f));
     ImGui::PushStyleColor(ImGuiCol_Border, border_col);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, dp(6.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(14.0f), dp(9.0f)));
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
@@ -45,7 +44,7 @@ void drawToastOverlay(const AppState& state, float viewport_width, float viewpor
     }
     ImGui::End();
 
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(1);
     ImGui::PopStyleColor(2);
 }
 

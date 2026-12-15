@@ -411,8 +411,8 @@ void drawFpaWaterfallAndSaasTab(const AppState& state) {
                 const ImU32 fill_u = ImGui::ColorConvertFloat4ToU32(ImVec4(c4.x, c4.y, c4.z, 0.78f));
                 const ImU32 edge_u = ImGui::ColorConvertFloat4ToU32(c4);
 
-                dl->AddRectFilled(p_tl, p_br, fill_u, dp(2.0f));
-                dl->AddRect(p_tl, p_br, edge_u, dp(2.0f), 0, 1.0f);
+                dl->AddRectFilled(p_tl, p_br, fill_u, 0.0f);
+                dl->AddRect(p_tl, p_br, edge_u, 0.0f, 0, 1.0f);
 
                 // Horizontal connector line to next bar
                 if (i + 1 < B) {
