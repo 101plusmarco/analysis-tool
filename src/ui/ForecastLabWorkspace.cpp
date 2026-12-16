@@ -1147,8 +1147,7 @@ void drawForecastLabRightPanel(AppState& state, float x, float y, float width, f
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.320f, 0.220f, 0.065f, 1.00f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.420f, 0.290f, 0.085f, 1.00f));
         ImGui::PushStyleColor(ImGuiCol_Border, ThemePalette::Amber);
-        if (ImGui::Button("Run All & Compare (Leaderboard)", ImVec2(-1.0f, dp(30.0f)))) {
-            fl.active_subtab = 1;
+        if (ImGui::Button("Run All & Compare", ImVec2(-1.0f, dp(30.0f)))) {
             state.runForecastLeaderboardAsync();
         }
         ImGui::PopStyleColor(3);
