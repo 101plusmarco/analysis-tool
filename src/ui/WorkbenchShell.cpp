@@ -19,28 +19,44 @@ namespace fiskal::ui {
 
 namespace {
 
-void drawToastOverlay(const AppState& state, float viewport_width, float viewport_height) {
+void drawToastOverlay(AppState& state, float viewport_width, float viewport_height) {
     if (state.toast_timer <= 0.0f || state.toast_message.empty()) return;
 
-    const ImVec2 txt_sz = ImGui::CalcTextSize(state.toast_message.c_str());
-    const float w = std::min(viewport_width - dp(40.0f), txt_sz.x + dp(36.0f));
-    const float h = dp(38.0f);
-    ImGui::SetNextWindowPos(ImVec2(viewport_width - w - dp(16.0f), viewport_height - h - dp(16.0f)));
-    ImGui::SetNextWindowSize(ImVec2(w, h));
+    const float pad_x = dp(14.0f);
+    const float pad_y = dp(9.0f);
+    const float max_w = std::max(dp(180.0f), std::min(dp(560.0f), viewport_width - dp(32.0f)));
+    const float max_text_w = std::max(dp(120.0f), max_w - 2.0f * pad_x);
+    const ImVec2 txt_sz = ImGui::CalcTextSize(state.toast_message.c_str(), nullptr, false, max_text_w);
+    const float w = std::min(max_w, txt_sz.x + 2.0f * pad_x + dp(4.0f));
+    const float h = std::max(dp(34.0f), txt_sz.y + 2.0f * pad_y + dp(2.0f));
+
+    ImGui::SetNextWindowPos(ImVec2(viewport_width - w - dp(16.0f), viewport_height - h - dp(16.0f)), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
 
     const ImVec4 border_col = state.toast_is_error ? ThemePalette::CoralRose : ThemePalette::MintTeal;
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.086f, 0.106f, 0.145f, 0.96f));
     ImGui::PushStyleColor(ImGuiCol_Border, border_col);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(14.0f), dp(9.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
 
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
-                                   ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoInputs |
-                                   ImGuiWindowFlags_NoSavedSettings;
+    // ImGuiWindowFlags_Tooltip keeps the toast in Display Layer 1 above all workspace panels
+    // so clicking panels or clicking the toast can never push it behind another window.
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_NoDecoration |
+                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                                   ImGuiWindowFlags_NoDocking;
     if (ImGui::Begin("##ToastBanner", nullptr, flags)) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + max_text_w);
         ImGui::PushStyleColor(ImGuiCol_Text, border_col);
         ImGui::TextUnformatted(state.toast_message.c_str());
         ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+
+        if (ImGui::IsWindowHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                state.toast_timer = 0.0f;
+            }
+        }
     }
     ImGui::End();
 
