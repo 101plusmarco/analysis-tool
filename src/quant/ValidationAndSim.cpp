@@ -786,6 +786,7 @@ MonteCarloResult runMonteCarloSimulation(
         res.terminal_bin_width = bw;
         res.terminal_bin_centers.resize(kBins);
         res.terminal_bin_densities.assign(kBins, 0.0);
+        res.terminal_bin_pct.assign(kBins, 0.0);
         for (int b = 0; b < kBins; ++b) {
             res.terminal_bin_centers[static_cast<size_t>(b)] = h_lo + (static_cast<double>(b) + 0.5) * bw;
         }
@@ -794,10 +795,15 @@ MonteCarloResult runMonteCarloSimulation(
             if (v < h_lo || v > h_hi) continue;
             int idx = std::clamp(static_cast<int>(std::floor((v - h_lo) / bw)), 0, kBins - 1);
             res.terminal_bin_densities[static_cast<size_t>(idx)] += 1.0;
+            res.terminal_bin_pct[static_cast<size_t>(idx)] += 1.0;
             ++in_range;
         }
         if (in_range > 0) {
             for (double& d : res.terminal_bin_densities) d /= (static_cast<double>(in_range) * bw);
+        }
+        if (n_paths > 0) {
+            const double inv_n = 100.0 / static_cast<double>(n_paths);
+            for (double& p : res.terminal_bin_pct) p *= inv_n;
         }
     }
 

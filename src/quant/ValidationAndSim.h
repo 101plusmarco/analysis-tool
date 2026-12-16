@@ -123,6 +123,7 @@ struct MonteCarloResult {
     // Terminal distribution summary
     std::vector<double> terminal_bin_centers;
     std::vector<double> terminal_bin_densities;
+    std::vector<double> terminal_bin_pct;
     double terminal_bin_width = 0.0;
     double terminal_mean = 0.0;
     double terminal_median = 0.0;

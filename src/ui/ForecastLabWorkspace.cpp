@@ -922,16 +922,17 @@ void drawMonteCarloTab(AppState& state) {
     // Subplot 2: Terminal Distribution Histogram
     if (beginInteractivePlot("Terminal Value Distribution (Horizon End)",
                           ImVec2(right_w, plot_h), ImPlotFlags_Crosshairs)) {
-        ImPlot::SetupAxes("Terminal Level", "Density", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        ImPlot::SetupAxes("Terminal Level", "% of Paths", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
         ImPlot::SetupAxisFormat(ImAxis_X1, formatAxisCompact);
-        if (!mc.terminal_bin_centers.empty()) {
+        ImPlot::SetupAxisFormat(ImAxis_Y1, "%.1f%%");
+        if (!mc.terminal_bin_centers.empty() && mc.terminal_bin_pct.size() == mc.terminal_bin_centers.size()) {
             ImPlotSpec bs;
             bs.FillColor = ThemePalette::MintTeal;
             bs.FillAlpha = 0.52f;
             bs.LineColor = ThemePalette::MintTeal;
-            ImPlot::PlotBars("Terminal Density",
+            ImPlot::PlotBars("% of Paths",
                              mc.terminal_bin_centers.data(),
-                             mc.terminal_bin_densities.data(),
+                             mc.terminal_bin_pct.data(),
                              static_cast<int>(mc.terminal_bin_centers.size()),
                              mc.terminal_bin_width * 0.9, bs);
         }
