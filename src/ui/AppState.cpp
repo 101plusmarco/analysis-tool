@@ -79,6 +79,7 @@ void AppState::loadFileAsync(const std::string& filepath) {
             portfolio.bl_views.clear();
             join_left_sheet = 0;
             join_right_sheet = (workbook.sheets.size() > 1) ? 1 : 0;
+            auto_compare_on_next_rebuild = true;
             setToast("Loaded " + workbook.source_name + " (" + std::to_string(workbook.sheets.size()) + " sheet(s))", false);
             rebuildWorkingTableAsync();
         });
@@ -114,6 +115,7 @@ void AppState::loadGoogleSheetAsync(const std::string& url) {
             portfolio.bl_views.clear();
             join_left_sheet = 0;
             join_right_sheet = (workbook.sheets.size() > 1) ? 1 : 0;
+            auto_compare_on_next_rebuild = true;
             setToast("Imported Google Sheet (" + std::to_string(workbook.activeSheet()->rowCount()) + " rows)", false);
             rebuildWorkingTableAsync();
         });
@@ -242,9 +244,14 @@ void AppState::rebuildWorkingTableAsync() {
             }
 
             // Refresh active analytical tab automatically when dataset changes
-            if (active_tab == WorkspaceTab::ForecastLab) {
+            const bool auto_compare = auto_compare_on_next_rebuild;
+            auto_compare_on_next_rebuild = false;
+            if (auto_compare) {
+                runForecastLeaderboardAsync(true);
+            } else if (active_tab == WorkspaceTab::ForecastLab) {
                 runForecastAutoFitAsync();
-            } else if (active_tab == WorkspaceTab::RiskFactors) {
+            }
+            if (active_tab == WorkspaceTab::RiskFactors) {
                 runRiskAndFactorsAsync();
             } else if (active_tab == WorkspaceTab::PortfolioStatArb) {
                 runPortfolioAndStatArbAsync();
@@ -522,9 +529,18 @@ void AppState::runForecastAutoFitAsync() {
         });
 }
 
-void AppState::runForecastLeaderboardAsync() {
+void AppState::runForecastLeaderboardAsync(bool silent_if_too_short) {
+    forecast.attempted_pipeline_gen = pipeline_generation;
+    forecast.attempted_series_name = selected_series_name;
+
     auto bundle = extractForecastBundle(*this);
     if (bundle.y.size() < 28) {
+        if (silent_if_too_short) {
+            if (bundle.y.size() >= 12) {
+                runForecastAutoFitAsync();
+            }
+            return;
+        }
         setToast("Need at least 28 finite observations to run Walk-Forward Cross-Validation.", true);
         return;
     }

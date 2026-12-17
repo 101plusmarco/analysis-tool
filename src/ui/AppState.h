@@ -250,6 +250,8 @@ struct AppState {
     bool left_panel_open = true;
     bool right_panel_open = true;
 
+    bool auto_compare_on_next_rebuild = false;
+
     // Data & ETL view options
     std::string selected_series_name;
     bool overlay_features_normalized = false;
@@ -284,7 +286,7 @@ struct AppState {
 
     // Phase 2 async runners
     void runForecastAutoFitAsync();
-    void runForecastLeaderboardAsync();
+    void runForecastLeaderboardAsync(bool silent_if_too_short = false);
     void runVolatilitySuiteAsync();
     void runMonteCarloAsync();
 
