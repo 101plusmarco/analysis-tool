@@ -29,22 +29,10 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
 
     if (ImGui::Begin("##TopCommandBar", nullptr, flags)) {
         // Row 1: Brand + Data Actions + Export + Panel Toggles
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float frame_h = ImGui::GetFrameHeight();
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddCircleFilled(ImVec2(p.x + dp(6.0f), p.y + frame_h * 0.5f), dp(4.5f),
-                            ImGui::ColorConvertFloat4ToU32(ThemePalette::Cobalt));
-        ImGui::Dummy(ImVec2(dp(16.0f), 1.0f));
-        ImGui::SameLine(0.0f, dp(2.0f));
-
+        ImGui::AlignTextToFramePadding();
         if (appFonts().ui_heading) ImGui::PushFont(appFonts().ui_heading);
         ImGui::TextUnformatted("Fiskal's Analysis Tool");
         if (appFonts().ui_heading) ImGui::PopFont();
-
-        if (viewport_width >= dp(1120.0f)) {
-            ImGui::SameLine(0.0f, dp(12.0f));
-            drawPillBadge("QUANT LAB", ThemePalette::Cobalt);
-        }
 
         ImGui::SameLine(0.0f, dp(14.0f));
         if (ImGui::Button("Open File")) {
