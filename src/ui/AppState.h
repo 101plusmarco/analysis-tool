@@ -157,7 +157,7 @@ struct CorporateDcfState {
 };
 
 struct DerivativesRatesState {
-    int active_subtab = 0; // 0=Options & Greeks, 1=IV Solver & Smile, 2=Bond Analytics, 3=Nelson-Siegel Curve
+    int active_subtab = 0; // 0=Options & Greeks, 1=IV Smile & SABR, 2=Exotics & Heston, 3=Bond Analytics, 4=Yield Curve (NS/NSS)
     uint64_t synced_pipeline_gen = 0;
 
     quant::OptionInputs opt_in;
@@ -172,6 +172,16 @@ struct DerivativesRatesState {
     quant::ImpliedVolResult iv_solved;
     std::vector<quant::VolSmilePoint> smile;
 
+    // Exotic & stochastic-vol controls/results
+    quant::HestonInputs heston_in;
+    quant::HestonResult heston_res;
+    double sabr_beta = 0.50;
+    quant::SabrCalibrationResult sabr_res;
+    quant::BarrierInputs barrier_in;
+    quant::BarrierResult barrier_res;
+    quant::AsianInputs asian_in;
+    quant::AsianResult asian_res;
+
     quant::BondInputs bond_in;
     double bond_market_price = 960.0;
     double solved_bond_ytm = 0.05;
@@ -182,6 +192,7 @@ struct DerivativesRatesState {
     std::vector<double> curve_yields = {0.043, 0.042, 0.041, 0.0395, 0.041, 0.0435, 0.0465};
     bool curve_from_workbook = false;
     quant::NelsonSiegelResult ns_res;
+    quant::SvenssonResult svensson_res;
 };
 
 struct SignalsBacktestState {
@@ -217,6 +228,10 @@ struct AppState {
     // Core data
     data::Workbook workbook;
     data::DataTable working_table;
+    std::shared_ptr<const data::DataTable> raw_sheet_snapshot;
+    std::shared_ptr<const data::DataTable> working_snapshot;
+    uint64_t raw_snapshot_wb_gen = 0;
+    int raw_snapshot_sheet_idx = -1;
     data::TransformPipelineConfig pipeline_cfg;
     double fitted_boxcox_lambda = 0.5;
     quant::DatasetHealthReport health_report;

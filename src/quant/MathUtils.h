@@ -36,6 +36,54 @@ NelderMeadResult nelderMeadMinimize(
     int max_iter = 600,
     double tol = 1e-7);
 
+struct LbfgsbResult {
+    Eigen::VectorXd params;
+    double fval = 0.0;
+    double proj_grad_norm = 0.0;
+    int iterations = 0;
+    bool converged = false;
+};
+
+// Box-constrained Limited-Memory BFGS (L-BFGS-B) with projected Armijo backtracking line search.
+// If fn_and_grad computes analytic gradients into `grad_out` (when non-null), uses exact gradients.
+LbfgsbResult lbfgsbMinimize(
+    const std::function<double(const Eigen::VectorXd&, Eigen::VectorXd*)>& fn_and_grad,
+    const Eigen::VectorXd& initial_x,
+    const Eigen::VectorXd& lower_bounds = {},
+    const Eigen::VectorXd& upper_bounds = {},
+    int max_iter = 200,
+    double gtol = 1e-7,
+    int m_history = 10);
+
+// Convenience L-BFGS-B overload using adaptive central finite-difference gradients
+LbfgsbResult lbfgsbMinimize(
+    const std::function<double(const Eigen::VectorXd&)>& fn,
+    const Eigen::VectorXd& initial_x,
+    const Eigen::VectorXd& lower_bounds = {},
+    const Eigen::VectorXd& upper_bounds = {},
+    int max_iter = 200,
+    double gtol = 1e-7,
+    int m_history = 10);
+
+struct NewtonResult {
+    Eigen::VectorXd params;
+    Eigen::MatrixXd hessian;
+    double fval = 0.0;
+    double proj_grad_norm = 0.0;
+    int iterations = 0;
+    bool converged = false;
+};
+
+// Damped Newton-Raphson with analytic gradient, analytic Hessian, Levenberg-Marquardt
+// positive-definite regularization, active-set box bounds, and Armijo line search.
+NewtonResult dampedNewtonMinimize(
+    const std::function<double(const Eigen::VectorXd&, Eigen::VectorXd*, Eigen::MatrixXd*)>& eval,
+    const Eigen::VectorXd& initial_x,
+    const Eigen::VectorXd& lower_bounds = {},
+    const Eigen::VectorXd& upper_bounds = {},
+    int max_iter = 80,
+    double gtol = 1e-8);
+
 struct OlsResult {
     Eigen::VectorXd beta;
     Eigen::VectorXd se;

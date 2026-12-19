@@ -2,10 +2,13 @@
 
 #include "quant/DescriptiveStats.h"
 #include "quant/MathUtils.h"
+#include "quant/ParallelFor.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <numeric>
 #include <random>
 
@@ -285,51 +288,71 @@ LeaderboardReport runWalkForwardLeaderboard(
     }
 
     const size_t total_steps = origins.size() * kNumBase + kNumBase;
-    size_t done_steps = 0;
+    std::atomic<size_t> done_steps{0};
+    std::mutex progress_mu;
+    auto reportProgress = [&]() {
+        const size_t done = done_steps.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (progress_cb) {
+            std::lock_guard<std::mutex> lk(progress_mu);
+            progress_cb(static_cast<float>(done) / static_cast<float>(total_steps));
+        }
+    };
 
-    // 1. Run walk-forward folds
-    for (size_t fold_i = 0; fold_i < origins.size(); ++fold_i) {
-        const size_t origin = origins[fold_i];
-        std::vector<double> y_tr(y.begin(), y.begin() + static_cast<ptrdiff_t>(origin));
+    bool valid_exog = !exog.empty();
+    if (valid_exog) {
+        for (const auto& col : exog) {
+            if (col.size() != n) {
+                valid_exog = false;
+                break;
+            }
+        }
+    }
+
+    // Pre-slice training/future windows once so all model workers read immutable fold data
+    struct FoldSlice {
+        size_t origin = 0;
+        std::vector<double> y_tr;
         std::vector<double> ts_tr;
+        std::vector<std::vector<double>> ex_tr;
+        std::vector<std::vector<double>> ex_fut;
+    };
+    std::vector<FoldSlice> fold_slices(origins.size());
+    for (size_t fold_i = 0; fold_i < origins.size(); ++fold_i) {
+        auto& fs = fold_slices[fold_i];
+        fs.origin = origins[fold_i];
+        fs.y_tr.assign(y.begin(), y.begin() + static_cast<ptrdiff_t>(fs.origin));
         if (timestamps.size() == n) {
-            ts_tr.assign(timestamps.begin(), timestamps.begin() + static_cast<ptrdiff_t>(origin));
-        }
-
-        std::vector<std::vector<double>> ex_tr, ex_fut;
-        bool valid_exog = !exog.empty();
-        if (valid_exog) {
-            for (const auto& col : exog) {
-                if (col.size() != n) {
-                    valid_exog = false;
-                    break;
-                }
-            }
+            fs.ts_tr.assign(timestamps.begin(), timestamps.begin() + static_cast<ptrdiff_t>(fs.origin));
         }
         if (valid_exog) {
-            ex_tr.resize(exog.size());
-            ex_fut.resize(exog.size());
+            fs.ex_tr.resize(exog.size());
+            fs.ex_fut.resize(exog.size());
             for (size_t c = 0; c < exog.size(); ++c) {
-                ex_tr[c].assign(exog[c].begin(), exog[c].begin() + static_cast<ptrdiff_t>(origin));
-                ex_fut[c].assign(exog[c].begin() + static_cast<ptrdiff_t>(origin),
-                                 exog[c].begin() + static_cast<ptrdiff_t>(origin + static_cast<size_t>(cv_h)));
+                fs.ex_tr[c].assign(exog[c].begin(), exog[c].begin() + static_cast<ptrdiff_t>(fs.origin));
+                fs.ex_fut[c].assign(exog[c].begin() + static_cast<ptrdiff_t>(fs.origin),
+                                    exog[c].begin() + static_cast<ptrdiff_t>(fs.origin + static_cast<size_t>(cv_h)));
             }
         }
+    }
 
-        for (size_t m = 0; m < kNumBase; ++m) {
+    // 1. Run walk-forward folds across all CPU cores (one model per parallel lane)
+    std::atomic<bool> was_cancelled{false};
+    parallelFor(0, kNumBase, [&](size_t m) {
+        for (size_t fold_i = 0; fold_i < fold_slices.size(); ++fold_i) {
             if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
-                report.error = "Leaderboard job cancelled.";
-                return report;
+                was_cancelled.store(true, std::memory_order_relaxed);
+                return;
             }
-            auto fc = fitModelByKind(kBaseModels[m], y_tr, cv_h, cfg, ts_tr, ex_tr, ex_fut);
+            const auto& fs = fold_slices[fold_i];
+            auto fc = fitModelByKind(kBaseModels[m], fs.y_tr, cv_h, cfg, fs.ts_tr, fs.ex_tr, fs.ex_fut);
             if (!fc.converged || fc.point_forecast.size() != static_cast<size_t>(cv_h)) {
                 accums[m].valid = false;
             } else {
                 accums[m].name = fc.model_name;
                 for (int h = 0; h < cv_h; ++h) {
-                    const double actual = y[origin + static_cast<size_t>(h)];
+                    const double actual = y[fs.origin + static_cast<size_t>(h)];
                     // Cumulative origin anchor avoids leaking unseen future actuals y[origin + h - 1]
-                    const double origin_val = y[origin - 1];
+                    const double origin_val = y[fs.origin - 1];
                     const double pred = fc.point_forecast[static_cast<size_t>(h)];
                     accums[m].y_true.push_back(actual);
                     accums[m].y_pred.push_back(pred);
@@ -341,10 +364,12 @@ LeaderboardReport runWalkForwardLeaderboard(
                     accums[m].prev_actual.push_back(origin_val);
                 }
             }
-            if (progress_cb) {
-                progress_cb(static_cast<float>(++done_steps) / static_cast<float>(total_steps));
-            }
+            reportProgress();
         }
+    });
+    if (was_cancelled.load(std::memory_order_relaxed)) {
+        report.error = "Leaderboard job cancelled.";
+        return report;
     }
 
     // Helper to score an accumulator into a ModelLeaderboardEntry
@@ -415,13 +440,22 @@ LeaderboardReport runWalkForwardLeaderboard(
         }
     }
 
-    // 2. Fit full-sample forecasts for every model
-    for (size_t m = 0; m < kNumBase; ++m) {
+    // 2. Fit full-sample forecasts for every model in parallel across CPU cores
+    std::vector<ForecastResult> full_fits(kNumBase);
+    parallelFor(0, kNumBase, [&](size_t m) {
         if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
-            report.error = "Leaderboard job cancelled.";
-            return report;
+            was_cancelled.store(true, std::memory_order_relaxed);
+            return;
         }
-        auto fc = fitModelByKind(kBaseModels[m], y, cfg.forecast_horizon, cfg, timestamps, exog, {});
+        full_fits[m] = fitModelByKind(kBaseModels[m], y, cfg.forecast_horizon, cfg, timestamps, exog, {});
+        reportProgress();
+    });
+    if (was_cancelled.load(std::memory_order_relaxed)) {
+        report.error = "Leaderboard job cancelled.";
+        return report;
+    }
+    for (size_t m = 0; m < kNumBase; ++m) {
+        auto& fc = full_fits[m];
         if (fc.converged) {
             for (auto& entry : report.entries) {
                 if (entry.kind == fc.kind) {
@@ -431,9 +465,6 @@ LeaderboardReport runWalkForwardLeaderboard(
                 }
             }
             report.full_forecasts.push_back(std::move(fc));
-        }
-        if (progress_cb) {
-            progress_cb(static_cast<float>(++done_steps) / static_cast<float>(total_steps));
         }
     }
 
@@ -662,13 +693,6 @@ MonteCarloResult runMonteCarloSimulation(
     const int kSampleCount = std::min(15, n_paths);
     res.sample_paths.assign(static_cast<size_t>(kSampleCount), std::vector<double>(static_cast<size_t>(H + 1), res.shocked_start_level));
 
-    std::mt19937_64 rng(cfg.seed);
-    std::normal_distribution<double> zdist(0.0, 1.0);
-    std::poisson_distribution<int> jump_count_dist(jump_lambda);
-    std::student_t_distribution<double> t_dist(std::max(2.1, t_fit.df));
-    std::uniform_int_distribution<size_t> idx_dist(0, m - 1);
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
-
     // Jump-compensated & Ito-adjusted drift for multiplicative GBM/Merton
     const double ito_adj = all_pos ? (-0.5 * (eff_sigma * eff_sigma - sigma_per * sigma_per)) : 0.0;
     const double jump_exp = std::clamp(jump_mu + 0.5 * jump_sigma * jump_sigma, -10.0, 10.0);
@@ -677,59 +701,90 @@ MonteCarloResult runMonteCarloSimulation(
                                  : 0.0;
     const double gbm_drift = mu_per + drift_shock_per + ito_adj - jump_comp;
 
-    for (int p = 0; p < n_paths; ++p) {
-        if ((p & 511) == 0) {
-            if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
-                res.error = "Monte Carlo simulation cancelled.";
-                return res;
-            }
-            if (progress_cb) {
-                progress_cb(0.85f * static_cast<float>(p) / static_cast<float>(n_paths));
+    // Deterministic multi-core path simulation (SplitMix64-seeded per 256-path block)
+    auto splitmix64 = [](uint64_t x) noexcept {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+    };
+
+    constexpr size_t kBlock = 256;
+    const size_t n_blocks = (static_cast<size_t>(n_paths) + kBlock - 1) / kBlock;
+    std::atomic<bool> mc_cancelled{false};
+    std::atomic<size_t> blocks_done{0};
+    std::mutex mc_prog_mu;
+
+    parallelFor(0, n_blocks, [&](size_t blk) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+            mc_cancelled.store(true, std::memory_order_relaxed);
+            return;
+        }
+        const size_t p_begin = blk * kBlock;
+        const size_t p_end = std::min(static_cast<size_t>(n_paths), p_begin + kBlock);
+
+        std::mt19937_64 rng(splitmix64(cfg.seed ^ (blk * 0xD6E8FEB86659FD93ULL)));
+        std::normal_distribution<double> zdist(0.0, 1.0);
+        std::poisson_distribution<int> jump_count_dist(jump_lambda);
+        std::student_t_distribution<double> t_dist(std::max(2.1, t_fit.df));
+        std::uniform_int_distribution<size_t> idx_dist(0, m - 1);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+        for (size_t p = p_begin; p < p_end; ++p) {
+            double cur = res.shocked_start_level;
+            cross[0][p] = cur;
+            size_t block_pos = idx_dist(rng);
+
+            for (int h = 1; h <= H; ++h) {
+                double step_inc = 0.0;
+                switch (cfg.process) {
+                    case MonteCarloProcess::Gbm:
+                        step_inc = gbm_drift + eff_sigma * zdist(rng);
+                        break;
+                    case MonteCarloProcess::MertonJumpDiffusion: {
+                        step_inc = gbm_drift + eff_sigma * zdist(rng);
+                        const int nj = jump_count_dist(rng);
+                        for (int j = 0; j < nj; ++j) {
+                            step_inc += jump_mu + jump_sigma * zdist(rng);
+                        }
+                        break;
+                    }
+                    case MonteCarloProcess::StudentT:
+                        step_inc = (t_fit.mu + drift_shock_per) + (t_fit.scale * vol_mult) * t_dist(rng);
+                        break;
+                    case MonteCarloProcess::StationaryBlockBootstrap: {
+                        if (h > 1) {
+                            if (u01(rng) < p_new_block) block_pos = idx_dist(rng);
+                            else block_pos = (block_pos + 1) % m;
+                        }
+                        const double centered = inc[block_pos] - mu_per;
+                        step_inc = (mu_per + drift_shock_per) + centered * vol_mult;
+                        break;
+                    }
+                }
+
+                if (all_pos) {
+                    cur *= std::exp(std::clamp(step_inc, -2.0, 2.0));
+                } else {
+                    cur += step_inc;
+                }
+                cross[static_cast<size_t>(h)][p] = cur;
+                if (p < static_cast<size_t>(kSampleCount)) {
+                    res.sample_paths[p][static_cast<size_t>(h)] = cur;
+                }
             }
         }
 
-        double cur = res.shocked_start_level;
-        cross[0][static_cast<size_t>(p)] = cur;
-        size_t block_pos = idx_dist(rng);
-
-        for (int h = 1; h <= H; ++h) {
-            double step_inc = 0.0;
-            switch (cfg.process) {
-                case MonteCarloProcess::Gbm:
-                    step_inc = gbm_drift + eff_sigma * zdist(rng);
-                    break;
-                case MonteCarloProcess::MertonJumpDiffusion: {
-                    step_inc = gbm_drift + eff_sigma * zdist(rng);
-                    const int nj = jump_count_dist(rng);
-                    for (int j = 0; j < nj; ++j) {
-                        step_inc += jump_mu + jump_sigma * zdist(rng);
-                    }
-                    break;
-                }
-                case MonteCarloProcess::StudentT:
-                    step_inc = (t_fit.mu + drift_shock_per) + (t_fit.scale * vol_mult) * t_dist(rng);
-                    break;
-                case MonteCarloProcess::StationaryBlockBootstrap: {
-                    if (h > 1) {
-                        if (u01(rng) < p_new_block) block_pos = idx_dist(rng);
-                        else block_pos = (block_pos + 1) % m;
-                    }
-                    const double centered = inc[block_pos] - mu_per;
-                    step_inc = (mu_per + drift_shock_per) + centered * vol_mult;
-                    break;
-                }
-            }
-
-            if (all_pos) {
-                cur *= std::exp(std::clamp(step_inc, -2.0, 2.0));
-            } else {
-                cur += step_inc;
-            }
-            cross[static_cast<size_t>(h)][static_cast<size_t>(p)] = cur;
-            if (p < kSampleCount) {
-                res.sample_paths[static_cast<size_t>(p)][static_cast<size_t>(h)] = cur;
-            }
+        const size_t done = blocks_done.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (progress_cb && ((done & 3) == 0 || done == n_blocks)) {
+            std::lock_guard<std::mutex> lk(mc_prog_mu);
+            progress_cb(0.85f * static_cast<float>(done) / static_cast<float>(n_blocks));
         }
+    });
+
+    if (mc_cancelled.load(std::memory_order_relaxed)) {
+        res.error = "Monte Carlo simulation cancelled.";
+        return res;
     }
 
     res.mean_path.resize(static_cast<size_t>(H + 1));
@@ -741,21 +796,21 @@ MonteCarloResult runMonteCarloSimulation(
     res.p90.resize(static_cast<size_t>(H + 1));
     res.p95.resize(static_cast<size_t>(H + 1));
 
-    for (int h = 0; h <= H; ++h) {
-        auto& slice = cross[static_cast<size_t>(h)];
+    parallelFor(0, static_cast<size_t>(H + 1), [&](size_t h) {
+        auto& slice = cross[h];
         double msum = 0.0;
         for (double v : slice) msum += v;
-        res.mean_path[static_cast<size_t>(h)] = msum / static_cast<double>(n_paths);
+        res.mean_path[h] = msum / static_cast<double>(n_paths);
 
         std::sort(slice.begin(), slice.end());
-        res.p05[static_cast<size_t>(h)] = quantileOfSorted(slice, 0.05);
-        res.p10[static_cast<size_t>(h)] = quantileOfSorted(slice, 0.10);
-        res.p25[static_cast<size_t>(h)] = quantileOfSorted(slice, 0.25);
-        res.p50[static_cast<size_t>(h)] = quantileOfSorted(slice, 0.50);
-        res.p75[static_cast<size_t>(h)] = quantileOfSorted(slice, 0.75);
-        res.p90[static_cast<size_t>(h)] = quantileOfSorted(slice, 0.90);
-        res.p95[static_cast<size_t>(h)] = quantileOfSorted(slice, 0.95);
-    }
+        res.p05[h] = quantileOfSorted(slice, 0.05);
+        res.p10[h] = quantileOfSorted(slice, 0.10);
+        res.p25[h] = quantileOfSorted(slice, 0.25);
+        res.p50[h] = quantileOfSorted(slice, 0.50);
+        res.p75[h] = quantileOfSorted(slice, 0.75);
+        res.p90[h] = quantileOfSorted(slice, 0.90);
+        res.p95[h] = quantileOfSorted(slice, 0.95);
+    });
 
     // Terminal distribution analytics & histogram
     const auto& term = cross.back(); // already sorted

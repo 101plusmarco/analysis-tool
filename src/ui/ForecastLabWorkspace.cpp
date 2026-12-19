@@ -773,8 +773,10 @@ void drawVolatilityTab(const AppState& state) {
     }
 
     ImGui::Spacing();
-    drawSectionHeader("VOLATILITY MODEL PARAMETERS",
-                      fl.vol_converted_from_levels ? "Fitted on Log Returns (auto-converted from levels)" : "Fitted directly on return series");
+    const std::string vol_hdr_hint =
+        (fl.vol_garch.converged && !fl.vol_garch.solver_name.empty() ? (fl.vol_garch.solver_name + "  |  ") : "") +
+        std::string(fl.vol_converted_from_levels ? "Log Returns (auto)" : "Raw Returns");
+    drawSectionHeader("VOLATILITY MODEL PARAMETERS (QML HESSIAN SE IN PARENS)", vol_hdr_hint.c_str());
 
     if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
     if (ImGui::BeginTable("##VolParamsTbl", 9,
@@ -783,25 +785,30 @@ void drawVolatilityTab(const AppState& state) {
                           ImVec2(0.0f, 0.0f))) {
         ImGui::TableSetupColumn("Model");
         ImGui::TableSetupColumn("omega");
-        ImGui::TableSetupColumn("alpha (ARCH)");
-        ImGui::TableSetupColumn("beta (GARCH)");
-        ImGui::TableSetupColumn("gamma (Lev)");
+        ImGui::TableSetupColumn("alpha (SE)");
+        ImGui::TableSetupColumn("beta (SE)");
+        ImGui::TableSetupColumn("gamma (SE)");
         ImGui::TableSetupColumn("Persistence");
         ImGui::TableSetupColumn("Long-Run Vol");
         ImGui::TableSetupColumn("Half-Life");
         ImGui::TableSetupColumn("AIC");
         ImGui::TableHeadersRow();
 
+        auto fmtParamSe = [](double val, double se) -> std::string {
+            if (std::isfinite(se)) return fmtNum(val, 4) + " (" + fmtNum(se, 3) + ")";
+            return fmtNum(val, 4);
+        };
+
         auto rowV = [&](const quant::VolatilityModelResult& v) {
             if (!v.converged) return;
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(v.model_name.c_str());
             ImGui::TableSetColumnIndex(1); ImGui::Text("%.2e", v.omega);
-            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(fmtNum(v.alpha, 4).c_str());
-            ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(fmtNum(v.beta, 4).c_str());
+            ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(fmtParamSe(v.alpha, v.se_alpha).c_str());
+            ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(fmtParamSe(v.beta, v.se_beta).c_str());
             ImGui::TableSetColumnIndex(4);
             ImGui::PushStyleColor(ImGuiCol_Text, v.gamma > 0.02 ? ThemePalette::CoralRose : ThemePalette::TextSecondary);
-            ImGui::TextUnformatted(fmtNum(v.gamma, 4).c_str());
+            ImGui::TextUnformatted(fmtParamSe(v.gamma, v.se_gamma).c_str());
             ImGui::PopStyleColor();
             ImGui::TableSetColumnIndex(5); ImGui::TextUnformatted(fmtNum(v.persistence, 4).c_str());
             ImGui::TableSetColumnIndex(6); ImGui::Text("%.2f%%", v.unconditional_ann_vol * 100.0);

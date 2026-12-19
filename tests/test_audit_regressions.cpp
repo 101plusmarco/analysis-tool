@@ -12,6 +12,7 @@
 #include "quant/FpaAnalytics.h"
 #include "quant/MathUtils.h"
 #include "quant/MlForecasters.h"
+#include "quant/ParallelFor.h"
 #include "quant/PortfolioOpt.h"
 #include "quant/RiskAnalytics.h"
 #include "quant/SignalsAndBacktest.h"
@@ -439,6 +440,202 @@ void testCalendarDateAdvancement() {
     }
 }
 
+void testHighPerformanceQuantAndExotics() {
+    using namespace fiskal::quant;
+    using namespace fiskal::data;
+
+    // 1. Higher-Order Solvers: L-BFGS-B & Damped Newton (Analytic Hessian) on 2D Rosenbrock
+    auto rosenEval = [](const Eigen::VectorXd& x, Eigen::VectorXd* g, Eigen::MatrixXd* H) -> double {
+        const double a = 1.0 - x(0);
+        const double b = x(1) - x(0) * x(0);
+        if (g) {
+            g->resize(2);
+            (*g)(0) = -2.0 * a - 400.0 * x(0) * b;
+            (*g)(1) = 200.0 * b;
+        }
+        if (H) {
+            H->resize(2, 2);
+            (*H)(0, 0) = 2.0 - 400.0 * b + 800.0 * x(0) * x(0);
+            (*H)(0, 1) = -400.0 * x(0);
+            (*H)(1, 0) = -400.0 * x(0);
+            (*H)(1, 1) = 200.0;
+        }
+        return a * a + 100.0 * b * b;
+    };
+    const Eigen::Vector2d r_init(-1.2, 1.0);
+    const auto lbf_res = lbfgsbMinimize(
+        [&](const Eigen::VectorXd& x, Eigen::VectorXd* g) { return rosenEval(x, g, nullptr); },
+        r_init, {}, {}, 200, 1e-8);
+    check(lbf_res.converged && std::abs(lbf_res.params(0) - 1.0) < 1e-5 && std::abs(lbf_res.params(1) - 1.0) < 1e-5,
+          "L-BFGS-B converges to exact Rosenbrock minimum (1, 1)");
+
+    const auto newt_res = dampedNewtonMinimize(rosenEval, r_init, {}, {}, 60, 1e-9);
+    check(newt_res.converged && std::abs(newt_res.params(0) - 1.0) < 1e-7 && std::abs(newt_res.params(1) - 1.0) < 1e-7,
+          "Damped Newton (Analytic Hessian) converges to exact Rosenbrock minimum (1, 1)");
+
+    // Active box bound check on L-BFGS-B
+    const auto box_res = lbfgsbMinimize(
+        [](const Eigen::VectorXd& x) { return (x(0) - 3.0) * (x(0) - 3.0) + (x(1) + 4.0) * (x(1) + 4.0); },
+        Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(-1.0, -2.0), Eigen::Vector2d(1.5, 2.0));
+    check(box_res.converged && std::abs(box_res.params(0) - 1.5) < 1e-6 && std::abs(box_res.params(1) - (-2.0)) < 1e-6,
+          "L-BFGS-B respects active box constraints exactly");
+
+    // 2. Exact Analytic GARCH(1,1) & GJR-GARCH(1,1) Gradient and Hessian vs Central Finite Differences
+    std::mt19937_64 grng(777);
+    std::normal_distribution<double> gz(0.0, 1.0);
+    std::vector<double> g_eps(180);
+    double gh = 0.0002;
+    for (size_t t = 0; t < g_eps.size(); ++t) {
+        g_eps[t] = std::sqrt(gh) * gz(grng);
+        const double ind = (g_eps[t] < 0.0) ? 1.0 : 0.0;
+        gh = 1e-5 + (0.06 + 0.08 * ind) * g_eps[t] * g_eps[t] + 0.85 * gh;
+    }
+
+    auto verifyGarchDerivs = [&](const Eigen::VectorXd& theta, bool is_gjr, const char* label) {
+        Eigen::VectorXd g_ana;
+        Eigen::MatrixXd h_ana;
+        const double f0 = evaluateGarchNllDerivatives(g_eps, 0.0002, theta, is_gjr, &g_ana, &h_ana, nullptr);
+        check(std::isfinite(f0) && g_ana.allFinite() && h_ana.allFinite(), label);
+
+        const Eigen::Index d = theta.size();
+        for (Eigen::Index i = 0; i < d; ++i) {
+            const double hi = std::max(1e-8, 1e-5 * std::abs(theta(i)));
+            Eigen::VectorXd tp = theta, tm = theta;
+            tp(i) += hi; tm(i) -= hi;
+            Eigen::VectorXd gp, gm;
+            const double fp = evaluateGarchNllDerivatives(g_eps, 0.0002, tp, is_gjr, &gp, nullptr, nullptr);
+            const double fm = evaluateGarchNllDerivatives(g_eps, 0.0002, tm, is_gjr, &gm, nullptr, nullptr);
+            const double g_fd = (fp - fm) / (2.0 * hi);
+            const double g_tol = 1e-4 * std::max(1.0, std::abs(g_fd));
+            checkNear(g_ana(i), g_fd, g_tol, "GARCH analytic gradient matches central FD");
+
+            for (Eigen::Index j = 0; j < d; ++j) {
+                const double h_fd = (gp(j) - gm(j)) / (2.0 * hi);
+                const double h_tol = 2e-4 * std::max(1.0, std::abs(h_fd));
+                checkNear(h_ana(j, i), h_fd, h_tol, "GARCH analytic Hessian matches central FD");
+            }
+        }
+    };
+    Eigen::VectorXd g_th(3); g_th << 1.2e-5, 0.08, 0.85;
+    verifyGarchDerivs(g_th, false, "GARCH(1,1) analytic gradient & Hessian finite");
+    Eigen::VectorXd gjr_th(4); gjr_th << 1.2e-5, 0.05, 0.09, 0.84;
+    verifyGarchDerivs(gjr_th, true, "GJR-GARCH(1,1) analytic gradient & Hessian finite");
+
+    const auto gfit = fitGarch11(g_eps, 10, 252.0);
+    const auto gjrfit = fitGjrGarch11(g_eps, 10, 252.0);
+    check(gfit.converged && std::isfinite(gfit.se_alpha) && gfit.se_alpha > 0.0 && std::isfinite(gfit.se_beta),
+          "GARCH(1,1) Damped Newton MLE converges with positive QML Hessian SEs");
+    check(gjrfit.converged && std::isfinite(gjrfit.se_gamma) && gjrfit.se_gamma > 0.0,
+          "GJR-GARCH(1,1) Damped Newton MLE converges with positive QML Hessian SEs");
+
+    // 3. Multi-Core ParallelFor: Nested Re-Entrancy & Deterministic Monte Carlo
+    std::atomic<int> nested_sum{0};
+    parallelFor(0, 8, [&](size_t i) {
+        parallelFor(0, 10, [&](size_t j) {
+            nested_sum.fetch_add(static_cast<int>(i + j), std::memory_order_relaxed);
+        });
+    });
+    check(nested_sum.load() == 8 * 45 + 10 * 28, "Nested parallelFor executes cleanly without deadlock");
+
+    std::vector<double> px_mc(60);
+    for (size_t i = 0; i < px_mc.size(); ++i) px_mc[i] = 100.0 * std::exp(0.002 * static_cast<double>(i));
+    MonteCarloConfig mc_cfg;
+    mc_cfg.num_paths = 2000;
+    mc_cfg.horizon = 12;
+    mc_cfg.seed = 987654ULL;
+    const auto mc_a = runMonteCarloSimulation(px_mc, mc_cfg);
+    const auto mc_b = runMonteCarloSimulation(px_mc, mc_cfg);
+    check(mc_a.ok && mc_b.ok && std::abs(mc_a.terminal_median - mc_b.terminal_median) < 1e-12 &&
+              std::abs(mc_a.p95.back() - mc_b.p95.back()) < 1e-12,
+          "Multi-core Monte Carlo simulation is bit-deterministic for fixed seed");
+
+    // 4. Zero-Copy Parallel CSV Parser + Compact Columnar Storage (100,000 rows)
+    std::string big_csv;
+    big_csv.reserve(5 * 1024 * 1024);
+    big_csv += "Date,Price,Volume,Return,Tag\n";
+    for (int r = 0; r < 100000; ++r) {
+        char line[96];
+        std::snprintf(line, sizeof(line), "2024-01-%02d,%.2f,%d,%.4f,T%d\n",
+                      (r % 28) + 1, 100.0 + 0.01 * r, 1000 + r, 0.001 * (r % 17), r % 5);
+        big_csv += line;
+    }
+    const auto fast_res = parseDelimitedFastParallel(big_csv, "big_100k.csv");
+    check(fast_res.ok() && fast_res.workbook.sheets[0].rowCount() == 100000,
+          "Parallel streaming CSV parser ingests 100,000 rows accurately");
+    if (fast_res.ok()) {
+        const auto& tbl = fast_res.workbook.sheets[0];
+        check(tbl.columns[1].compact_storage && tbl.columns[1].raw_values.empty(),
+              "Numeric column uses zero-string compact columnar storage");
+        checkNear(tbl.columns[1].numeric_values[0], 100.0, 1e-9, "Compact CSV first row matches");
+        checkNear(tbl.columns[1].numeric_values[99999], 1099.99, 1e-6, "Compact CSV last row matches");
+        check(!tbl.columns[0].displayValue(50000).empty() && !tbl.columns[1].displayValue(50000).empty(),
+              "Compact columns format displayValue() lazily on demand");
+    }
+
+    // 5. Heston Stochastic Volatility (BSM Limit + Put-Call Parity)
+    HestonInputs h_bsm{OptionType::Call, 100.0, 105.0, 1.0, 0.045, 0.015, 0.22 * 0.22, 2.0, 0.22 * 0.22, 1e-6, -0.5};
+    const auto h_lim = priceHestonOption(h_bsm);
+    const auto bsm_ref = priceBlackScholes(OptionInputs{OptionType::Call, 100.0, 105.0, 1.0, 0.045, 0.015, 0.22});
+    check(h_lim.ok && std::abs(h_lim.price - bsm_ref.price) < 1e-5,
+          "Heston zero vol-of-vol limit matches Black-Scholes analytically");
+
+    HestonInputs hc{OptionType::Call, 100.0, 95.0, 1.0, 0.04, 0.01, 0.04, 2.0, 0.05, 0.45, -0.70};
+    HestonInputs hp = hc; hp.type = OptionType::Put;
+    const auto h_call = priceHestonOption(hc);
+    const auto h_put = priceHestonOption(hp);
+    const double pcp_rhs = hc.spot * std::exp(-hc.div_yield * hc.time_years) -
+                           hc.strike * std::exp(-hc.risk_free * hc.time_years);
+    check(h_call.ok && h_put.ok && std::abs((h_call.price - h_put.price) - pcp_rhs) < 1e-6,
+          "Heston Albrecher trap-free pricer satisfies exact Put-Call Parity");
+
+    // 6. SABR Hagan Analytic Vol & L-BFGS-B Smile Calibration
+    const SabrParams true_sabr{0.25, 0.50, -0.45, 0.60};
+    const std::vector<double> sabr_k = {75, 80, 85, 90, 95, 100, 105, 110, 115, 120, 125};
+    std::vector<double> sabr_v;
+    for (double k : sabr_k) sabr_v.push_back(evalSabrImpliedVol(100.0, k, 1.0, true_sabr));
+    const auto sabr_cal = calibrateSabrLbfgsb(100.0, 1.0, 0.50, sabr_k, sabr_v);
+    check(sabr_cal.converged && sabr_cal.rmse_vol_bps < 0.5 &&
+              std::abs(sabr_cal.params.rho - true_sabr.rho) < 1e-2 &&
+              std::abs(sabr_cal.params.nu - true_sabr.nu) < 1e-2,
+          "SABR L-BFGS-B calibration recovers exact smile parameters (RMSE < 0.5 bps)");
+
+    // 7. Reiner-Rubinstein Barrier Option Exact In-Out Parity (All 4 combinations)
+    for (OptionType ot : {OptionType::Call, OptionType::Put}) {
+        for (double strike : {80.0, 105.0, 125.0}) {
+            BarrierInputs di{ot, BarrierType::DownAndIn,  100.0, strike, 88.0, 0.0, 1.0, 0.045, 0.015, 0.24};
+            BarrierInputs do_{ot, BarrierType::DownAndOut, 100.0, strike, 88.0, 0.0, 1.0, 0.045, 0.015, 0.24};
+            const auto r_di = priceBarrierOption(di);
+            const auto r_do = priceBarrierOption(do_);
+            check(r_di.ok && r_do.ok && std::abs((r_di.price + r_do.price) - r_di.vanilla_price) < 1e-8,
+                  "Down-and-In + Down-and-Out == Vanilla BSM exact parity");
+
+            BarrierInputs ui{ot, BarrierType::UpAndIn,  100.0, strike, 118.0, 0.0, 1.0, 0.045, 0.015, 0.24};
+            BarrierInputs uo{ot, BarrierType::UpAndOut, 100.0, strike, 118.0, 0.0, 1.0, 0.045, 0.015, 0.24};
+            const auto r_ui = priceBarrierOption(ui);
+            const auto r_uo = priceBarrierOption(uo);
+            check(r_ui.ok && r_uo.ok && std::abs((r_ui.price + r_uo.price) - r_ui.vanilla_price) < 1e-8,
+                  "Up-and-In + Up-and-Out == Vanilla BSM exact parity");
+        }
+    }
+
+    // 8. Kemna-Vorst Geometric Asian & Multi-Core Control-Variate Arithmetic Asian
+    AsianInputs ai{OptionType::Call, 100.0, 100.0, 1.0, 0.05, 0.01, 0.25, 12, 16000, 4242ULL};
+    const auto a_res = priceAsianOption(ai);
+    check(a_res.ok && a_res.geometric_exact_price > 0.0 &&
+              a_res.arithmetic_cv_price >= a_res.geometric_exact_price - 1e-3 &&
+              a_res.arithmetic_cv_price < a_res.vanilla_price &&
+              a_res.arithmetic_std_error < 0.02,
+          "Asian Call satisfies Geometric <= Arithmetic < Vanilla with tight CV std error");
+
+    // 9. Nelson-Siegel-Svensson (6-Parameter L-BFGS-B Yield Curve)
+    const std::vector<double> nss_t = {0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 20.0, 30.0};
+    std::vector<double> nss_y;
+    for (double tau : nss_t) nss_y.push_back(evalSvenssonSpot(tau, 0.048, -0.012, 0.015, -0.010, 1.0, 5.0));
+    const auto nss_fit = fitSvenssonCurve(nss_t, nss_y);
+    check(nss_fit.ok && nss_fit.rmse_bps < 0.5,
+          "Svensson 6-parameter L-BFGS-B curve fits synthetic sovereign curve to < 0.5 bps");
+}
+
 } // namespace
 
 int main() {
@@ -447,6 +644,7 @@ int main() {
     testEconometricsAndForecastRegressions();
     testRiskPortfolioCorporateAndSignalsRegressions();
     testCalendarDateAdvancement();
+    testHighPerformanceQuantAndExotics();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All Fiskal's Analysis Tool audit regression tests passed.\n";

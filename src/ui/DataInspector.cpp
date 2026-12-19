@@ -317,6 +317,7 @@ void drawDataInspector(AppState& state, float x, float y, float width, float hei
                 }
 
                 if (role_changed) {
+                    state.raw_sheet_snapshot.reset();
                     state.rebuildWorkingTableAsync();
                 }
             }

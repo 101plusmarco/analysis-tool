@@ -323,7 +323,7 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                     for (size_t r = 0; r < total_rows; ++r) {
                         bool match = false;
                         for (const auto& col : table.columns) {
-                            if (data::toLowerAscii(col.raw_values[r]).find(filter_lower) != std::string::npos) {
+                            if (data::toLowerAscii(col.displayValue(r)).find(filter_lower) != std::string::npos) {
                                 match = true;
                                 break;
                             }
@@ -375,7 +375,7 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                             for (int c = 0; c < col_count; ++c) {
                                 ImGui::TableSetColumnIndex(c + 1);
                                 const auto& col = table.columns[static_cast<size_t>(c)];
-                                const std::string& cell = col.raw_values[r];
+                                const std::string cell = col.displayValue(r);
                                 const bool missing = (col.type != data::ColumnType::Text)
                                                          ? !std::isfinite(col.numeric_values[r])
                                                          : cell.empty();

@@ -3,6 +3,7 @@
 #include "data/Dataset.h"
 #include "quant/Econometrics.h"
 #include "quant/MathUtils.h"
+#include "quant/ParallelFor.h"
 
 #include <Eigen/Dense>
 
@@ -143,30 +144,73 @@ std::unique_ptr<RegTreeNode> fitRegTree(const std::vector<std::vector<double>>& 
     int best_feat = -1;
     double best_thresh = 0.0;
 
-    std::vector<size_t> sorted_idx = indices;
-    for (size_t f = 0; f < n_feat; ++f) {
-        std::sort(sorted_idx.begin(), sorted_idx.end(),
-                  [&](size_t a, size_t b) { return X[a][f] < X[b][f]; });
+    if (n >= 48 && n_feat >= 4) {
+        struct FeatBest {
+            double gain = 1e-10;
+            double thresh = 0.0;
+            bool found = false;
+        };
+        std::vector<FeatBest> cands(n_feat);
+        parallelFor(0, n_feat, [&](size_t f) {
+            std::vector<size_t> sorted_idx = indices;
+            std::sort(sorted_idx.begin(), sorted_idx.end(),
+                      [&](size_t a, size_t b) { return X[a][f] < X[b][f]; });
 
-        double left_sum = 0.0;
-        for (size_t i = 0; i + static_cast<size_t>(min_samples_leaf) < n; ++i) {
-            left_sum += residuals[sorted_idx[i]];
-            const size_t left_cnt = i + 1;
-            if (left_cnt < static_cast<size_t>(min_samples_leaf)) continue;
+            double left_sum = 0.0;
+            for (size_t i = 0; i + static_cast<size_t>(min_samples_leaf) < n; ++i) {
+                left_sum += residuals[sorted_idx[i]];
+                const size_t left_cnt = i + 1;
+                if (left_cnt < static_cast<size_t>(min_samples_leaf)) continue;
 
-            const double cur_val = X[sorted_idx[i]][f];
-            const double next_val = X[sorted_idx[i + 1]][f];
-            if (next_val - cur_val <= 1e-12) continue;
+                const double cur_val = X[sorted_idx[i]][f];
+                const double next_val = X[sorted_idx[i + 1]][f];
+                if (next_val - cur_val <= 1e-12) continue;
 
-            const size_t right_cnt = n - left_cnt;
-            const double right_sum = sum_r - left_sum;
-            const double gain = (left_sum * left_sum) / (static_cast<double>(left_cnt) + reg_lambda) +
-                                (right_sum * right_sum) / (static_cast<double>(right_cnt) + reg_lambda) -
-                                parent_score;
-            if (gain > best_gain) {
-                best_gain = gain;
+                const size_t right_cnt = n - left_cnt;
+                const double right_sum = sum_r - left_sum;
+                const double gain = (left_sum * left_sum) / (static_cast<double>(left_cnt) + reg_lambda) +
+                                    (right_sum * right_sum) / (static_cast<double>(right_cnt) + reg_lambda) -
+                                    parent_score;
+                if (gain > cands[f].gain) {
+                    cands[f].gain = gain;
+                    cands[f].thresh = 0.5 * (cur_val + next_val);
+                    cands[f].found = true;
+                }
+            }
+        });
+        for (size_t f = 0; f < n_feat; ++f) {
+            if (cands[f].found && cands[f].gain > best_gain) {
+                best_gain = cands[f].gain;
                 best_feat = static_cast<int>(f);
-                best_thresh = 0.5 * (cur_val + next_val);
+                best_thresh = cands[f].thresh;
+            }
+        }
+    } else {
+        std::vector<size_t> sorted_idx = indices;
+        for (size_t f = 0; f < n_feat; ++f) {
+            std::sort(sorted_idx.begin(), sorted_idx.end(),
+                      [&](size_t a, size_t b) { return X[a][f] < X[b][f]; });
+
+            double left_sum = 0.0;
+            for (size_t i = 0; i + static_cast<size_t>(min_samples_leaf) < n; ++i) {
+                left_sum += residuals[sorted_idx[i]];
+                const size_t left_cnt = i + 1;
+                if (left_cnt < static_cast<size_t>(min_samples_leaf)) continue;
+
+                const double cur_val = X[sorted_idx[i]][f];
+                const double next_val = X[sorted_idx[i + 1]][f];
+                if (next_val - cur_val <= 1e-12) continue;
+
+                const size_t right_cnt = n - left_cnt;
+                const double right_sum = sum_r - left_sum;
+                const double gain = (left_sum * left_sum) / (static_cast<double>(left_cnt) + reg_lambda) +
+                                    (right_sum * right_sum) / (static_cast<double>(right_cnt) + reg_lambda) -
+                                    parent_score;
+                if (gain > best_gain) {
+                    best_gain = gain;
+                    best_feat = static_cast<int>(f);
+                    best_thresh = 0.5 * (cur_val + next_val);
+                }
             }
         }
     }

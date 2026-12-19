@@ -260,8 +260,36 @@ SarimaCandidateFit fitSingleSarimaOrder(const std::vector<double>& u_series,
 
     NelderMeadResult opt;
     if (n_params > 0) {
-        opt = nelderMeadMinimize([&](const std::vector<double>& par) { return evalCss(par); },
-                                 init, step, 500, 1e-7);
+        // Primary: L-BFGS-B quasi-Newton optimizer on CSS objective (with Nelder-Mead fallback)
+        Eigen::VectorXd x0(n_params), lb(n_params), ub(n_params);
+        for (int i = 0; i < n_params; ++i) {
+            x0(i) = init[static_cast<size_t>(i)];
+            if (i < n_const) {
+                lb(i) = -std::numeric_limits<double>::infinity();
+                ub(i) = std::numeric_limits<double>::infinity();
+            } else {
+                lb(i) = -0.98;
+                ub(i) = 0.98;
+            }
+        }
+        auto cssEig = [&](const Eigen::VectorXd& xv) -> double {
+            std::vector<double> pv(static_cast<size_t>(n_params));
+            for (int i = 0; i < n_params; ++i) pv[static_cast<size_t>(i)] = xv(i);
+            const double val = evalCss(pv);
+            return (std::isfinite(val) && val < 1e200) ? val : std::numeric_limits<double>::quiet_NaN();
+        };
+        const auto lbf = lbfgsbMinimize(cssEig, x0, lb, ub, 120, 1e-6);
+        if (std::isfinite(lbf.fval) && lbf.fval < 1e200 && lbf.params.size() == n_params) {
+            opt.params.resize(static_cast<size_t>(n_params));
+            for (int i = 0; i < n_params; ++i) opt.params[static_cast<size_t>(i)] = lbf.params(i);
+            opt.fval = lbf.fval;
+            opt.converged = lbf.converged;
+        }
+        if (!opt.converged || opt.params.empty()) {
+            const auto nm = nelderMeadMinimize([&](const std::vector<double>& par) { return evalCss(par); },
+                                               opt.params.empty() ? init : opt.params, step, 500, 1e-7);
+            if (nm.fval < opt.fval || opt.params.empty()) opt = nm;
+        }
     } else {
         opt.params = init;
         opt.fval = evalCss(init);

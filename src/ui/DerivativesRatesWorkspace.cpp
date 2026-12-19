@@ -265,8 +265,111 @@ void drawBondAnalyticsTab(const AppState& state) {
     if (appFonts().mono_regular) ImGui::PopFont();
 }
 
+void drawExoticsAndStochVolTab(const AppState& state) {
+    const auto& dr = state.derivatives;
+    const float avail_h = ImGui::GetContentRegionAvail().y;
+    const float plot_h = std::max(dp(210.0f), avail_h * 0.56f);
+    const float lw = std::max(1.5f, 2.0f * uiScale());
+
+    // Build Heston & SABR implied volatility skew curves across strikes
+    std::vector<double> ks, mkt_iv, sabr_iv, heston_iv;
+    const double fwd = dr.opt_in.spot *
+                       std::exp((dr.opt_in.risk_free - dr.opt_in.div_yield) * dr.opt_in.time_years);
+    for (const auto& pt : dr.smile) {
+        ks.push_back(pt.strike);
+        mkt_iv.push_back(pt.implied_vol * 100.0);
+        if (dr.sabr_res.converged) {
+            const double sv = quant::evalSabrImpliedVol(fwd, pt.strike, dr.opt_in.time_years, dr.sabr_res.params);
+            sabr_iv.push_back(std::isfinite(sv) ? sv * 100.0 : pt.implied_vol * 100.0);
+        }
+        quant::HestonInputs hi = dr.heston_in;
+        hi.strike = pt.strike;
+        const auto hr = quant::priceHestonOption(hi);
+        heston_iv.push_back(hr.ok ? hr.implied_bsm_vol * 100.0 : dr.opt_in.volatility * 100.0);
+    }
+
+    if (beginInteractivePlot("Stochastic Volatility Skew: Heston (Albrecher Trap-Free) & SABR (L-BFGS-B Fit)",
+                             ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs)) {
+        ImPlot::SetupAxes("Strike Price ($)", "Implied Volatility (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        if (!ks.empty()) {
+            ImPlot::PlotScatter("Market Smile", ks.data(), mkt_iv.data(), static_cast<int>(ks.size()),
+                                ImPlotSpec(ImPlotProp_Marker, ImPlotMarker_Circle, ImPlotProp_MarkerSize, dp(5.0f),
+                                           ImPlotProp_MarkerFillColor, ThemePalette::Cobalt,
+                                           ImPlotProp_LineColor, ThemePalette::Cobalt));
+            if (sabr_iv.size() == ks.size()) {
+                ImPlot::PlotLine("SABR (L-BFGS-B Fit)", ks.data(), sabr_iv.data(), static_cast<int>(ks.size()),
+                                 ImPlotSpec(ImPlotProp_LineColor, ThemePalette::MintTeal, ImPlotProp_LineWeight, lw * 1.15f));
+            }
+            if (heston_iv.size() == ks.size()) {
+                ImPlot::PlotLine("Heston Stoch-Vol Skew", ks.data(), heston_iv.data(), static_cast<int>(ks.size()),
+                                 ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Amber, ImPlotProp_LineWeight, lw * 1.1f));
+            }
+        }
+        ImPlot::EndPlot();
+    }
+
+    ImGui::Spacing();
+    char hint[192];
+    std::snprintf(hint, sizeof(hint),
+                  "SABR (L-BFGS-B): a=%.3f, b=%.2f, rho=%+.2f, nu=%.2f (RMSE %.1f bps) | Heston Feller=%.2f (%s)",
+                  dr.sabr_res.params.alpha, dr.sabr_res.params.beta, dr.sabr_res.params.rho, dr.sabr_res.params.nu,
+                  dr.sabr_res.rmse_vol_bps, dr.heston_res.feller_ratio,
+                  dr.heston_res.feller_satisfied ? "OK" : "Violated");
+    drawSectionHeader("EXOTIC & STOCHASTIC-VOLATILITY PRICING BENCHMARK", hint);
+
+    if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+    if (ImGui::BeginTable("##ExoticCompareTbl", 4,
+                          ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersOuter |
+                              ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchSame,
+                          ImVec2(0.0f, 0.0f))) {
+        ImGui::TableSetupColumn("Model / Instrument");
+        ImGui::TableSetupColumn("Fair Value ($)");
+        ImGui::TableSetupColumn("vs Vanilla BSM");
+        ImGui::TableSetupColumn("Diagnostic / Spec");
+        ImGui::TableHeadersRow();
+
+        auto addRow = [&](const char* name, double px, double van, const std::string& diag, const ImVec4& col) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(name);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::PushStyleColor(ImGuiCol_Text, col);
+            ImGui::Text("$%.4f", px);
+            ImGui::PopStyleColor();
+            ImGui::TableSetColumnIndex(2); ImGui::Text("%+.4f", px - van);
+            ImGui::TableSetColumnIndex(3); ImGui::TextUnformatted(diag.c_str());
+        };
+
+        const double van = dr.bsm.price;
+        addRow("Vanilla Black-Scholes", van, van, "Closed-Form Benchmark", ThemePalette::Cobalt);
+        if (dr.heston_res.ok) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "Implied BSM Vol: %.2f%% | kappa=%.2f, xi=%.2f, rho=%+.2f",
+                          dr.heston_res.implied_bsm_vol * 100.0, dr.heston_in.kappa, dr.heston_in.xi, dr.heston_in.rho);
+            addRow("Heston Stochastic Volatility", dr.heston_res.price, van, buf, ThemePalette::Amber);
+        }
+        if (dr.barrier_res.ok) {
+            static const char* kBarNames[] = {"Down-and-Out", "Down-and-In", "Up-and-Out", "Up-and-In"};
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "%s @ H=$%.2f (Rebate $%.2f)",
+                          kBarNames[static_cast<int>(dr.barrier_in.barrier_type)],
+                          dr.barrier_in.barrier, dr.barrier_in.rebate);
+            addRow("Barrier (Reiner-Rubinstein)", dr.barrier_res.price, van, buf, ThemePalette::CoralRose);
+        }
+        if (dr.asian_res.ok) {
+            char gbuf[96], abuf[96];
+            std::snprintf(gbuf, sizeof(gbuf), "Kemna-Vorst Exact (%d fixings)", dr.asian_in.fixings);
+            std::snprintf(abuf, sizeof(abuf), "Multi-Core Control-Variate MC (SE = $%.5f)", dr.asian_res.arithmetic_std_error);
+            addRow("Geometric Asian (Exact)", dr.asian_res.geometric_exact_price, van, gbuf, ThemePalette::MintTeal);
+            addRow("Arithmetic Asian (CV MC)", dr.asian_res.arithmetic_cv_price, van, abuf, ThemePalette::Violet);
+        }
+        ImGui::EndTable();
+    }
+    if (appFonts().mono_regular) ImGui::PopFont();
+}
+
 void drawNelsonSiegelTab(const AppState& state) {
     const auto& ns = state.derivatives.ns_res;
+    const auto& nss = state.derivatives.svensson_res;
     if (!ns.ok) return;
 
     const float avail_h = ImGui::GetContentRegionAvail().y;
@@ -274,19 +377,28 @@ void drawNelsonSiegelTab(const AppState& state) {
     const float lw = std::max(1.5f, 2.0f * uiScale());
 
     std::vector<double> obs_pct(ns.obs_yields.size()), spot_pct(ns.fitted_spot_curve.size()), fwd_pct(ns.implied_forward_curve.size());
+    std::vector<double> nss_spot_pct(nss.fitted_spot_curve.size());
     for (size_t i = 0; i < obs_pct.size(); ++i) obs_pct[i] = ns.obs_yields[i] * 100.0;
     for (size_t i = 0; i < spot_pct.size(); ++i) {
         spot_pct[i] = ns.fitted_spot_curve[i] * 100.0;
         fwd_pct[i] = ns.implied_forward_curve[i] * 100.0;
     }
+    for (size_t i = 0; i < nss_spot_pct.size(); ++i) {
+        nss_spot_pct[i] = nss.fitted_spot_curve[i] * 100.0;
+    }
 
-    if (beginInteractivePlot("Nelson-Siegel Sovereign Spot Curve & Implied Instantaneous Forward Rate (%)",
+    if (beginInteractivePlot("Sovereign Yield Curve: Nelson-Siegel (4-Factor) vs Svensson (6-Factor L-BFGS-B) (%)",
                           ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs)) {
         ImPlot::SetupAxes("Maturity Tenor (Years)", "Annualized Yield (%)", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
 
-        ImPlot::PlotLine("Nelson-Siegel Spot Curve", ns.grid_tenors.data(), spot_pct.data(),
+        ImPlot::PlotLine("Nelson-Siegel Spot", ns.grid_tenors.data(), spot_pct.data(),
                          static_cast<int>(ns.grid_tenors.size()),
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Cobalt, ImPlotProp_LineWeight, lw * 1.1f));
+        if (nss.ok && !nss.grid_tenors.empty()) {
+            ImPlot::PlotLine("Svensson (6-Factor L-BFGS-B)", nss.grid_tenors.data(), nss_spot_pct.data(),
+                             static_cast<int>(nss.grid_tenors.size()),
+                             ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Violet, ImPlotProp_LineWeight, lw * 1.15f));
+        }
         ImPlot::PlotLine("Implied Instantaneous Forward", ns.grid_tenors.data(), fwd_pct.data(),
                          static_cast<int>(ns.grid_tenors.size()),
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Amber, ImPlotProp_LineWeight, lw));
@@ -298,10 +410,15 @@ void drawNelsonSiegelTab(const AppState& state) {
     }
 
     ImGui::Spacing();
-    char ns_hint[160];
-    std::snprintf(ns_hint, sizeof(ns_hint), "b0=%.2f%% (Level) | b1=%+.2f%% (Slope) | b2=%+.2f%% (Curv) | lam=%.3f | RMSE=%.2f bps",
-                  ns.beta0 * 100.0, ns.beta1 * 100.0, ns.beta2 * 100.0, ns.lambda, ns.rmse_bps);
-    drawSectionHeader("NELSON-SIEGEL PARAMETER FIT & TENOR RESIDUALS", ns_hint);
+    char ns_hint[192];
+    if (nss.ok) {
+        std::snprintf(ns_hint, sizeof(ns_hint), "NS RMSE=%.2f bps | Svensson (6F) RMSE=%.2f bps | lam1=%.2f, lam2=%.2f",
+                      ns.rmse_bps, nss.rmse_bps, nss.lambda1, nss.lambda2);
+    } else {
+        std::snprintf(ns_hint, sizeof(ns_hint), "b0=%.2f%% | b1=%+.2f%% | b2=%+.2f%% | lam=%.3f | RMSE=%.2f bps",
+                      ns.beta0 * 100.0, ns.beta1 * 100.0, ns.beta2 * 100.0, ns.lambda, ns.rmse_bps);
+    }
+    drawSectionHeader("NELSON-SIEGEL & SVENSSON CURVE FIT RESIDUALS", ns_hint);
 
     if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
     if (ImGui::BeginTable("##NsTenorTbl", 5,
@@ -388,13 +505,14 @@ void drawDerivativesRatesCenterWorkspace(AppState& state, float x, float y, floa
 
         ImGui::Spacing();
 
-        static constexpr std::array<const char*, 4> kSubTabs = {
-            "Options Pricer, Greeks & Payoff",
-            "Implied Volatility & Smile",
-            "Fixed Income Bond Analytics",
-            "Nelson-Siegel Yield Curve"
+        static constexpr std::array<const char*, 5> kSubTabs = {
+            "Options & Greeks",
+            "IV Solver & Smile",
+            "Exotics & Stoch-Vol",
+            "Bond Analytics",
+            "Yield Curve (NS/NSS)"
         };
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             if (i > 0) ImGui::SameLine(0.0f, dp(6.0f));
             const bool act = (state.derivatives.active_subtab == i);
             ImGui::PushStyleColor(ImGuiCol_Button, act ? ImVec4(0.157f, 0.255f, 0.431f, 1.0f) : ThemePalette::CardBg);
@@ -412,8 +530,9 @@ void drawDerivativesRatesCenterWorkspace(AppState& state, float x, float y, floa
             switch (state.derivatives.active_subtab) {
                 case 0: drawOptionsGreeksTab(state); break;
                 case 1: drawIvSmileTab(state); break;
-                case 2: drawBondAnalyticsTab(state); break;
-                case 3: drawNelsonSiegelTab(state); break;
+                case 2: drawExoticsAndStochVolTab(state); break;
+                case 3: drawBondAnalyticsTab(state); break;
+                case 4: drawNelsonSiegelTab(state); break;
                 default: break;
             }
         }
@@ -475,6 +594,27 @@ void drawDerivativesRatesRightPanel(AppState& state, float x, float y, float wid
         sliderF("##MktOptPx", dr.market_option_price, 0.05f, std::max(100.0f, static_cast<float>(dr.spot_slider_anchor * 0.8)), "Mkt Opt Price: $%.2f");
         sliderF("##SmileSkew", dr.smile_skew, -0.50f, 0.30f, "Smile Skew: %+.2f");
         sliderF("##SmileConv", dr.smile_convexity, 0.0f, 1.00f, "Smile Curv: %.2f");
+
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("Exotics & Stoch-Vol (Heston / SABR / Barrier / Asian)")) {
+            sliderF("##HestKappa", dr.heston_in.kappa, 0.2f, 8.0f, "Heston kappa: %.2f");
+            sliderPct("##HestTheta", dr.heston_in.theta, 0.5f, 40.0f, "Long-Run Var theta: %.1f%%");
+            sliderF("##HestXi", dr.heston_in.xi, 0.05f, 1.50f, "Vol-of-Vol xi: %.2f");
+            sliderF("##HestRho", dr.heston_in.rho, -0.95f, 0.95f, "Spot-Vol rho: %+.2f");
+            sliderF("##SabrBeta", dr.sabr_beta, 0.0f, 1.0f, "SABR CEV beta: %.2f");
+
+            int btype = static_cast<int>(dr.barrier_in.barrier_type);
+            static const char* kBarTypes[] = {"Down-and-Out", "Down-and-In", "Up-and-Out", "Up-and-In"};
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::Combo("##BarType", &btype, kBarTypes, 4)) {
+                dr.barrier_in.barrier_type = static_cast<quant::BarrierType>(btype);
+                changed = true;
+            }
+            sliderF("##BarLevel", dr.barrier_in.barrier, 1.0f, spot_max, "Barrier H: $%.2f");
+            sliderF("##BarRebate", dr.barrier_in.rebate, 0.0f, 25.0f, "Rebate: $%.2f");
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderInt("##AsianFix", &dr.asian_in.fixings, 2, 252, "Asian Fixings: %d")) changed = true;
+        }
 
         ImGui::Spacing();
         drawSectionHeader("FIXED INCOME BOND PRICER");

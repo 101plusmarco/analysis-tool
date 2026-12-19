@@ -42,6 +42,8 @@ struct Column {
     ColumnRole role = ColumnRole::None;
     bool is_percent_formatted = false;
     bool is_currency_formatted = false;
+    // True when Numeric/Date column omits per-row raw_values strings (zero-string compact storage for massive files)
+    bool compact_storage = false;
 
     // For Numeric: parsed float64 (NaN if missing).
     // For Date: UTC Unix timestamp in seconds (NaN if missing).
@@ -49,7 +51,8 @@ struct Column {
     std::vector<double> numeric_values;
     std::vector<std::string> raw_values;
 
-    size_t size() const noexcept { return raw_values.size(); }
+    size_t size() const noexcept { return std::max(numeric_values.size(), raw_values.size()); }
+    std::string displayValue(size_t row) const;
     size_t missingCount() const noexcept;
     double missingRatio() const noexcept;
 };

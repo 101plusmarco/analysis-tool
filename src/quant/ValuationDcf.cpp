@@ -1,5 +1,7 @@
 #include "quant/ValuationDcf.h"
 
+#include "quant/ParallelFor.h"
+
 #include <algorithm>
 #include <cmath>
 #include <random>
@@ -179,30 +181,60 @@ MonteCarloDcfResult runMonteCarloDcf(const DcfAssumptions& a,
     const int N_sim = std::clamp(mc_cfg.num_simulations, 500, 25000);
     res.num_simulations = N_sim;
 
-    std::mt19937_64 rng(mc_cfg.seed);
-    std::normal_distribution<double> zdist(0.0, 1.0);
+    // Parallel multi-core DCF simulation with deterministic per-block RNG seeding
+    constexpr size_t kBlock = 256;
+    const size_t n_blocks = (static_cast<size_t>(N_sim) + kBlock - 1) / kBlock;
+    std::vector<std::vector<double>> block_prices(n_blocks);
+    std::vector<double> block_sums(n_blocks, 0.0);
+    std::vector<size_t> block_above(n_blocks, 0);
+
+    auto splitmix64 = [](uint64_t x) noexcept {
+        x += 0x9E3779B97F4A7C15ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        return x ^ (x >> 31);
+    };
+
+    parallelFor(0, n_blocks, [&](size_t blk) {
+        const size_t i_begin = blk * kBlock;
+        const size_t i_end = std::min(static_cast<size_t>(N_sim), i_begin + kBlock);
+        auto& out_p = block_prices[blk];
+        out_p.reserve(i_end - i_begin);
+
+        std::mt19937_64 rng(splitmix64(mc_cfg.seed ^ (blk * 0x9E3779B97F4A7C15ULL)));
+        std::normal_distribution<double> zdist(0.0, 1.0);
+        double local_sum = 0.0;
+        size_t local_above = 0;
+
+        for (size_t i = i_begin; i < i_end; ++i) {
+            DcfAssumptions ac = a;
+            WaccResult wr = base_wacc;
+
+            ac.stage1_growth = std::clamp(a.stage1_growth + mc_cfg.growth_std * zdist(rng), -0.15, 0.60);
+            ac.stage2_growth = std::clamp(a.stage2_growth + 0.5 * mc_cfg.growth_std * zdist(rng), -0.05, 0.30);
+            ac.target_ebit_margin = std::clamp(a.target_ebit_margin + mc_cfg.margin_std * zdist(rng), 0.02, 0.70);
+            wr.wacc = std::clamp(base_wacc.wacc + mc_cfg.wacc_std * zdist(rng), 0.04, 0.30);
+            ac.terminal_growth = std::clamp(a.terminal_growth + mc_cfg.term_growth_std * zdist(rng), 0.0, wr.wacc - 0.005);
+
+            const auto v = runDcfValuation(ac, wr);
+            if (v.ok && std::isfinite(v.implied_price_blended)) {
+                out_p.push_back(v.implied_price_blended);
+                local_sum += v.implied_price_blended;
+                if (v.implied_price_blended > a.current_share_price) ++local_above;
+            }
+        }
+        block_sums[blk] = local_sum;
+        block_above[blk] = local_above;
+    });
 
     std::vector<double> prices;
     prices.reserve(static_cast<size_t>(N_sim));
     double sum = 0.0;
     size_t above_mkt = 0;
-
-    for (int i = 0; i < N_sim; ++i) {
-        DcfAssumptions ac = a;
-        WaccResult wr = base_wacc;
-
-        ac.stage1_growth = std::clamp(a.stage1_growth + mc_cfg.growth_std * zdist(rng), -0.15, 0.60);
-        ac.stage2_growth = std::clamp(a.stage2_growth + 0.5 * mc_cfg.growth_std * zdist(rng), -0.05, 0.30);
-        ac.target_ebit_margin = std::clamp(a.target_ebit_margin + mc_cfg.margin_std * zdist(rng), 0.02, 0.70);
-        wr.wacc = std::clamp(base_wacc.wacc + mc_cfg.wacc_std * zdist(rng), 0.04, 0.30);
-        ac.terminal_growth = std::clamp(a.terminal_growth + mc_cfg.term_growth_std * zdist(rng), 0.0, wr.wacc - 0.005);
-
-        const auto v = runDcfValuation(ac, wr);
-        if (v.ok && std::isfinite(v.implied_price_blended)) {
-            prices.push_back(v.implied_price_blended);
-            sum += v.implied_price_blended;
-            if (v.implied_price_blended > a.current_share_price) ++above_mkt;
-        }
+    for (size_t blk = 0; blk < n_blocks; ++blk) {
+        prices.insert(prices.end(), block_prices[blk].begin(), block_prices[blk].end());
+        sum += block_sums[blk];
+        above_mkt += block_above[blk];
     }
 
     if (prices.size() < 20) return res;

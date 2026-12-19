@@ -1,5 +1,7 @@
 #pragma once
 
+#include <Eigen/Dense>
+
 #include <limits>
 #include <string>
 #include <vector>
@@ -40,6 +42,14 @@ struct VolatilityModelResult {
     double aic = std::numeric_limits<double>::quiet_NaN();
     double bic = std::numeric_limits<double>::quiet_NaN();
 
+    // Bollerslev-Wooldridge QML / Fisher standard errors from the exact analytic Hessian
+    double se_omega = std::numeric_limits<double>::quiet_NaN();
+    double se_alpha = std::numeric_limits<double>::quiet_NaN();
+    double se_gamma = std::numeric_limits<double>::quiet_NaN();
+    double se_beta = std::numeric_limits<double>::quiet_NaN();
+    std::string solver_name;
+    int solver_iterations = 0;
+
     // Per-period conditional volatility (same length as return series)
     std::vector<double> cond_vol;
     std::vector<double> cond_ann_vol;
@@ -72,5 +82,17 @@ VolatilityModelResult fitGarch11(const std::vector<double>& returns,
 VolatilityModelResult fitGjrGarch11(const std::vector<double>& returns,
                                     int horizon,
                                     double annualization = 252.0);
+
+// Exact Gaussian GARCH(1,1) / GJR-GARCH(1,1) negative log-likelihood, analytic gradient,
+// and analytic Hessian with respect to natural parameters:
+//   is_gjr == false: theta = [omega, alpha, beta]
+//   is_gjr == true:  theta = [omega, alpha, gamma, beta]
+double evaluateGarchNllDerivatives(const std::vector<double>& eps,
+                                   double h0,
+                                   const Eigen::VectorXd& theta,
+                                   bool is_gjr,
+                                   Eigen::VectorXd* grad_out = nullptr,
+                                   Eigen::MatrixXd* hess_out = nullptr,
+                                   Eigen::MatrixXd* opg_out = nullptr);
 
 } // namespace fiskal::quant

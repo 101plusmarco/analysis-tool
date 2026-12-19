@@ -196,16 +196,24 @@ void AppState::rebuildWorkingTableAsync() {
     const data::DataTable* sheet = workbook.activeSheet();
     if (!sheet) {
         working_table = data::DataTable{};
+        working_snapshot.reset();
+        raw_sheet_snapshot.reset();
         health_report = quant::DatasetHealthReport{};
         return;
     }
 
     const uint64_t gen = ++pipeline_generation;
-    const data::DataTable raw_copy = *sheet;
+    if (!raw_sheet_snapshot || raw_snapshot_wb_gen != workbook_gen ||
+        raw_snapshot_sheet_idx != workbook.active_sheet_index) {
+        raw_sheet_snapshot = std::make_shared<const data::DataTable>(*sheet);
+        raw_snapshot_wb_gen = workbook_gen;
+        raw_snapshot_sheet_idx = workbook.active_sheet_index;
+    }
+    const auto raw_snap = raw_sheet_snapshot;
     const data::TransformPipelineConfig cfg_copy = pipeline_cfg;
 
     struct PipelineOutput {
-        data::DataTable table;
+        std::shared_ptr<const data::DataTable> table_ptr;
         quant::DatasetHealthReport health;
         double fitted_lambda = 0.5;
     };
@@ -213,17 +221,27 @@ void AppState::rebuildWorkingTableAsync() {
 
     worker.submit(
         "Running ETL & Descriptive Analytics...",
-        [raw_copy, cfg_copy, out](quant::JobHandle& job) {
+        [raw_snap, cfg_copy, out](quant::JobHandle& job) {
             job.setProgress(0.20f);
-            out->table = data::applyTransformPipeline(raw_copy, cfg_copy, &out->fitted_lambda);
+            const bool is_noop = (cfg_copy.imputation == data::ImputationMethod::None &&
+                                  cfg_copy.resample == data::ResampleFrequency::None &&
+                                  !cfg_copy.enable_winsorize &&
+                                  cfg_copy.series_transform == data::SeriesTransform::RawLevel);
+            if (is_noop) {
+                out->table_ptr = raw_snap;
+            } else {
+                out->table_ptr = std::make_shared<data::DataTable>(
+                    data::applyTransformPipeline(*raw_snap, cfg_copy, &out->fitted_lambda));
+            }
             if (job.isCancelled()) return;
             job.setProgress(0.55f);
-            out->health = quant::computeDatasetHealth(out->table);
+            out->health = quant::computeDatasetHealth(*out->table_ptr);
             job.setProgress(0.95f);
         },
         [this, gen, out](const quant::JobHandle& job) {
             if (gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
-            working_table = std::move(out->table);
+            working_snapshot = out->table_ptr;
+            working_table = *out->table_ptr;
             health_report = std::move(out->health);
             fitted_boxcox_lambda = out->fitted_lambda;
             raw_col_missing_counts.clear();
@@ -1186,11 +1204,63 @@ void AppState::recomputeDerivativesAndRates() {
     derivatives.binomial = quant::priceBinomialTree(derivatives.opt_in, derivatives.binomial_steps);
     derivatives.iv_solved = quant::solveImpliedVolatility(derivatives.opt_in, derivatives.market_option_price);
     derivatives.smile = quant::buildVolatilitySmile(derivatives.opt_in, derivatives.smile_skew, derivatives.smile_convexity);
+
+    // Sync shared spot/strike/maturity/rates into exotic pricers
+    derivatives.heston_in.type = derivatives.opt_in.type;
+    derivatives.heston_in.spot = derivatives.opt_in.spot;
+    derivatives.heston_in.strike = derivatives.opt_in.strike;
+    derivatives.heston_in.time_years = derivatives.opt_in.time_years;
+    derivatives.heston_in.risk_free = derivatives.opt_in.risk_free;
+    derivatives.heston_in.div_yield = derivatives.opt_in.div_yield;
+    derivatives.heston_in.v0 = derivatives.opt_in.volatility * derivatives.opt_in.volatility;
+    derivatives.heston_res = quant::priceHestonOption(derivatives.heston_in);
+
+    // Calibrate SABR (Hagan 2002) via L-BFGS-B to the active implied volatility smile
+    if (derivatives.smile.size() >= 3) {
+        std::vector<double> ks, ivs;
+        ks.reserve(derivatives.smile.size());
+        ivs.reserve(derivatives.smile.size());
+        for (const auto& pt : derivatives.smile) {
+            if (std::isfinite(pt.implied_vol) && pt.implied_vol > 0.005) {
+                ks.push_back(pt.strike);
+                ivs.push_back(pt.implied_vol);
+            }
+        }
+        const double fwd = derivatives.opt_in.spot *
+                           std::exp((derivatives.opt_in.risk_free - derivatives.opt_in.div_yield) *
+                                    derivatives.opt_in.time_years);
+        derivatives.sabr_res = quant::calibrateSabrLbfgsb(fwd, derivatives.opt_in.time_years,
+                                                          derivatives.sabr_beta, ks, ivs);
+    }
+
+    // Reiner-Rubinstein Barrier & Kemna-Vorst/MC Asian
+    derivatives.barrier_in.option_type = derivatives.opt_in.type;
+    derivatives.barrier_in.spot = derivatives.opt_in.spot;
+    derivatives.barrier_in.strike = derivatives.opt_in.strike;
+    derivatives.barrier_in.time_years = derivatives.opt_in.time_years;
+    derivatives.barrier_in.risk_free = derivatives.opt_in.risk_free;
+    derivatives.barrier_in.div_yield = derivatives.opt_in.div_yield;
+    derivatives.barrier_in.volatility = derivatives.opt_in.volatility;
+    if (derivatives.barrier_in.barrier <= 0.0) {
+        derivatives.barrier_in.barrier = std::round(derivatives.opt_in.spot * 0.85);
+    }
+    derivatives.barrier_res = quant::priceBarrierOption(derivatives.barrier_in);
+
+    derivatives.asian_in.type = derivatives.opt_in.type;
+    derivatives.asian_in.spot = derivatives.opt_in.spot;
+    derivatives.asian_in.strike = derivatives.opt_in.strike;
+    derivatives.asian_in.time_years = derivatives.opt_in.time_years;
+    derivatives.asian_in.risk_free = derivatives.opt_in.risk_free;
+    derivatives.asian_in.div_yield = derivatives.opt_in.div_yield;
+    derivatives.asian_in.volatility = derivatives.opt_in.volatility;
+    derivatives.asian_res = quant::priceAsianOption(derivatives.asian_in);
+
     derivatives.bond_res = quant::priceFixedRateBond(derivatives.bond_in);
     bool ytm_ok = false;
     derivatives.solved_bond_ytm = quant::solveBondYtm(derivatives.bond_in, derivatives.bond_market_price, &ytm_ok);
     derivatives.solved_bond_ytm_ok = ytm_ok;
     derivatives.ns_res = quant::fitNelsonSiegelCurve(derivatives.curve_tenors, derivatives.curve_yields);
+    derivatives.svensson_res = quant::fitSvenssonCurve(derivatives.curve_tenors, derivatives.curve_yields);
 }
 
 void AppState::runSignalsAndBacktestAsync() {
@@ -1306,13 +1376,13 @@ void AppState::runSignalsAndBacktestAsync() {
 
 void AppState::exportCsvAsync(const std::string& filepath) {
     if (filepath.empty()) return;
-    const data::DataTable copy = working_table;
+    const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
     auto err = std::make_shared<std::string>();
     worker.submit(
         "Exporting CSV...",
-        [copy, filepath, err](quant::JobHandle& job) {
+        [snap, filepath, err](quant::JobHandle& job) {
             job.setProgress(0.3f);
-            data::exportTableToCsv(copy, filepath, *err);
+            data::exportTableToCsv(*snap, filepath, *err);
         },
         [this, filepath, err](const quant::JobHandle& job) {
             if (job.isCancelled()) return;
@@ -1324,15 +1394,15 @@ void AppState::exportCsvAsync(const std::string& filepath) {
 
 void AppState::exportXlsxAsync(const std::string& filepath) {
     if (filepath.empty()) return;
-    const data::DataTable copy = working_table;
+    const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
     const quant::DatasetHealthReport hcopy = health_report;
     const std::string src = workbook.source_name;
     auto err = std::make_shared<std::string>();
     worker.submit(
         "Exporting .xlsx Report...",
-        [copy, hcopy, filepath, src, err](quant::JobHandle& job) {
+        [snap, hcopy, filepath, src, err](quant::JobHandle& job) {
             job.setProgress(0.3f);
-            data::exportReportToXlsx(copy, hcopy, filepath, src, *err);
+            data::exportReportToXlsx(*snap, hcopy, filepath, src, *err);
         },
         [this, filepath, err](const quant::JobHandle& job) {
             if (job.isCancelled()) return;
@@ -1344,15 +1414,15 @@ void AppState::exportXlsxAsync(const std::string& filepath) {
 
 void AppState::exportMarkdownAsync(const std::string& filepath) {
     if (filepath.empty()) return;
-    const data::DataTable copy = working_table;
+    const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
     const quant::DatasetHealthReport hcopy = health_report;
     const std::string src = workbook.source_name;
     auto err = std::make_shared<std::string>();
     worker.submit(
         "Exporting Markdown Tearsheet...",
-        [copy, hcopy, filepath, src, err](quant::JobHandle& job) {
+        [snap, hcopy, filepath, src, err](quant::JobHandle& job) {
             job.setProgress(0.3f);
-            data::exportTearsheetToMarkdown(copy, hcopy, filepath, src, *err);
+            data::exportTearsheetToMarkdown(*snap, hcopy, filepath, src, *err);
         },
         [this, filepath, err](const quant::JobHandle& job) {
             if (job.isCancelled()) return;
@@ -1364,15 +1434,15 @@ void AppState::exportMarkdownAsync(const std::string& filepath) {
 
 void AppState::exportHtmlAsync(const std::string& filepath) {
     if (filepath.empty()) return;
-    const data::DataTable copy = working_table;
+    const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
     const quant::DatasetHealthReport hcopy = health_report;
     const std::string src = workbook.source_name;
     auto err = std::make_shared<std::string>();
     worker.submit(
         "Exporting HTML Tearsheet...",
-        [copy, hcopy, filepath, src, err](quant::JobHandle& job) {
+        [snap, hcopy, filepath, src, err](quant::JobHandle& job) {
             job.setProgress(0.3f);
-            data::exportTearsheetToHtml(copy, hcopy, filepath, src, *err);
+            data::exportTearsheetToHtml(*snap, hcopy, filepath, src, *err);
         },
         [this, filepath, err](const quant::JobHandle& job) {
             if (job.isCancelled()) return;

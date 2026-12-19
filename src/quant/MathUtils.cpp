@@ -259,6 +259,365 @@ NelderMeadResult nelderMeadMinimize(
     return res;
 }
 
+namespace {
+
+Eigen::VectorXd projectBox(const Eigen::VectorXd& x,
+                           const Eigen::VectorXd& lb,
+                           const Eigen::VectorXd& ub) {
+    Eigen::VectorXd p = x;
+    for (Eigen::Index i = 0; i < p.size(); ++i) {
+        if (i < lb.size() && std::isfinite(lb(i)) && p(i) < lb(i)) p(i) = lb(i);
+        if (i < ub.size() && std::isfinite(ub(i)) && p(i) > ub(i)) p(i) = ub(i);
+    }
+    return p;
+}
+
+double projectedGradInfNorm(const Eigen::VectorXd& x,
+                            const Eigen::VectorXd& g,
+                            const Eigen::VectorXd& lb,
+                            const Eigen::VectorXd& ub) {
+    const Eigen::VectorXd step = x - projectBox(x - g, lb, ub);
+    return step.lpNorm<Eigen::Infinity>();
+}
+
+void zeroBlockedComponents(const Eigen::VectorXd& x,
+                           const Eigen::VectorXd& lb,
+                           const Eigen::VectorXd& ub,
+                           Eigen::VectorXd& dir) {
+    for (Eigen::Index i = 0; i < dir.size(); ++i) {
+        const bool at_lo = (i < lb.size() && std::isfinite(lb(i)) && x(i) <= lb(i) + 1e-12);
+        const bool at_hi = (i < ub.size() && std::isfinite(ub(i)) && x(i) >= ub(i) - 1e-12);
+        if ((at_lo && dir(i) < 0.0) || (at_hi && dir(i) > 0.0)) {
+            dir(i) = 0.0;
+        }
+    }
+}
+
+} // namespace
+
+LbfgsbResult lbfgsbMinimize(
+    const std::function<double(const Eigen::VectorXd&, Eigen::VectorXd*)>& fn_and_grad,
+    const Eigen::VectorXd& initial_x,
+    const Eigen::VectorXd& lower_bounds,
+    const Eigen::VectorXd& upper_bounds,
+    int max_iter,
+    double gtol,
+    int m_history) {
+    LbfgsbResult res;
+    const Eigen::Index n = initial_x.size();
+    if (n == 0 || !initial_x.allFinite() || max_iter <= 0) return res;
+
+    const int m = std::clamp(m_history, 3, 25);
+    Eigen::VectorXd x = projectBox(initial_x, lower_bounds, upper_bounds);
+    Eigen::VectorXd g(n);
+    double fx = fn_and_grad(x, &g);
+    if (!std::isfinite(fx) || !g.allFinite()) {
+        res.params = x;
+        res.fval = fx;
+        return res;
+    }
+
+    std::vector<Eigen::VectorXd> s_hist;
+    std::vector<Eigen::VectorXd> y_hist;
+    std::vector<double> rho_hist;
+    s_hist.reserve(static_cast<size_t>(m));
+    y_hist.reserve(static_cast<size_t>(m));
+    rho_hist.reserve(static_cast<size_t>(m));
+
+    double pgn = projectedGradInfNorm(x, g, lower_bounds, upper_bounds);
+    int iter = 0;
+    bool converged = (pgn <= gtol);
+
+    for (; iter < max_iter && !converged; ++iter) {
+        // Two-loop L-BFGS recursion on free subspace
+        Eigen::VectorXd q = g;
+        zeroBlockedComponents(x, lower_bounds, upper_bounds, q);
+        const size_t k = s_hist.size();
+        std::vector<double> alpha_w(k, 0.0);
+
+        for (size_t i = k; i-- > 0;) {
+            alpha_w[i] = rho_hist[i] * s_hist[i].dot(q);
+            q.noalias() -= alpha_w[i] * y_hist[i];
+        }
+
+        double gamma = 1.0;
+        if (k > 0) {
+            const double yy = y_hist.back().squaredNorm();
+            const double sy = s_hist.back().dot(y_hist.back());
+            if (yy > 1e-24 && sy > 0.0) {
+                gamma = std::clamp(sy / yy, 1e-8, 1e8);
+            }
+        }
+        Eigen::VectorXd r = gamma * q;
+        for (size_t i = 0; i < k; ++i) {
+            const double beta_w = rho_hist[i] * y_hist[i].dot(r);
+            r.noalias() += s_hist[i] * (alpha_w[i] - beta_w);
+        }
+
+        Eigen::VectorXd p = -r;
+        zeroBlockedComponents(x, lower_bounds, upper_bounds, p);
+        if (!p.allFinite() || g.dot(p) >= -1e-16 * g.norm() * p.norm()) {
+            p = -g;
+            zeroBlockedComponents(x, lower_bounds, upper_bounds, p);
+            s_hist.clear();
+            y_hist.clear();
+            rho_hist.clear();
+        }
+        if (p.lpNorm<Eigen::Infinity>() <= 1e-15) {
+            converged = (pgn <= std::max(gtol * 10.0, 1e-6));
+            break;
+        }
+
+        // Projected Armijo backtracking line search
+        auto runLineSearch = [&](const Eigen::VectorXd& dir, Eigen::VectorXd& x_next, double& f_next) -> bool {
+            double step = 1.0;
+            const double p_inf = dir.lpNorm<Eigen::Infinity>();
+            if (k == 0 && p_inf > 1.0) step = 1.0 / p_inf;
+
+            for (int ls = 0; ls < 32; ++ls) {
+                x_next = projectBox(x + step * dir, lower_bounds, upper_bounds);
+                const Eigen::VectorXd d = x_next - x;
+                if (d.lpNorm<Eigen::Infinity>() <= 1e-15) return false;
+                const double dir_deriv = g.dot(d);
+                if (dir_deriv >= 0.0) {
+                    step *= 0.5;
+                    continue;
+                }
+                f_next = fn_and_grad(x_next, nullptr);
+                if (std::isfinite(f_next) && f_next <= fx + 1e-4 * dir_deriv) {
+                    return true;
+                }
+                step *= 0.5;
+            }
+            return false;
+        };
+
+        Eigen::VectorXd x_next;
+        double f_next = fx;
+        bool accepted = runLineSearch(p, x_next, f_next);
+        if (!accepted && !s_hist.empty()) {
+            // Reset quasi-Newton history and retry with steepest projected descent
+            s_hist.clear();
+            y_hist.clear();
+            rho_hist.clear();
+            p = -g;
+            zeroBlockedComponents(x, lower_bounds, upper_bounds, p);
+            accepted = runLineSearch(p, x_next, f_next);
+        }
+        if (!accepted) {
+            converged = (pgn <= std::max(gtol * 100.0, 1e-5));
+            break;
+        }
+
+        Eigen::VectorXd g_next(n);
+        const double f_eval = fn_and_grad(x_next, &g_next);
+        if (!std::isfinite(f_eval) || !g_next.allFinite()) break;
+        f_next = f_eval;
+
+        const Eigen::VectorXd s = x_next - x;
+        const Eigen::VectorXd y = g_next - g;
+        const double sy = s.dot(y);
+        if (sy > 1e-12 * s.norm() * y.norm()) {
+            if (static_cast<int>(s_hist.size()) >= m) {
+                s_hist.erase(s_hist.begin());
+                y_hist.erase(y_hist.begin());
+                rho_hist.erase(rho_hist.begin());
+            }
+            s_hist.push_back(s);
+            y_hist.push_back(y);
+            rho_hist.push_back(1.0 / sy);
+        }
+
+        const double rel_df = std::abs(fx - f_next) / std::max(1.0, std::abs(fx));
+        x = std::move(x_next);
+        g = std::move(g_next);
+        fx = f_next;
+        pgn = projectedGradInfNorm(x, g, lower_bounds, upper_bounds);
+
+        if (pgn <= gtol || (rel_df < 1e-13 && s.lpNorm<Eigen::Infinity>() < 1e-10)) {
+            converged = true;
+            ++iter;
+            break;
+        }
+    }
+
+    res.params = std::move(x);
+    res.fval = fx;
+    res.proj_grad_norm = pgn;
+    res.iterations = iter;
+    res.converged = converged && std::isfinite(fx) && fx < 1e200;
+    return res;
+}
+
+LbfgsbResult lbfgsbMinimize(
+    const std::function<double(const Eigen::VectorXd&)>& fn,
+    const Eigen::VectorXd& initial_x,
+    const Eigen::VectorXd& lower_bounds,
+    const Eigen::VectorXd& upper_bounds,
+    int max_iter,
+    double gtol,
+    int m_history) {
+    auto wrapped = [&](const Eigen::VectorXd& x, Eigen::VectorXd* grad_out) -> double {
+        const double f0 = fn(x);
+        if (!grad_out) return f0;
+        const Eigen::Index n = x.size();
+        grad_out->resize(n);
+        if (!std::isfinite(f0)) {
+            grad_out->setConstant(std::numeric_limits<double>::quiet_NaN());
+            return f0;
+        }
+        Eigen::VectorXd xp = x;
+        for (Eigen::Index i = 0; i < n; ++i) {
+            const double h = 1e-6 * std::max(1.0, std::abs(x(i)));
+            const double lo = (i < lower_bounds.size() && std::isfinite(lower_bounds(i)))
+                                  ? lower_bounds(i)
+                                  : -std::numeric_limits<double>::infinity();
+            const double hi = (i < upper_bounds.size() && std::isfinite(upper_bounds(i)))
+                                  ? upper_bounds(i)
+                                  : std::numeric_limits<double>::infinity();
+            const double x_hi = std::min(hi, x(i) + h);
+            const double x_lo = std::max(lo, x(i) - h);
+            const double denom = x_hi - x_lo;
+            if (denom <= 1e-15) {
+                (*grad_out)(i) = 0.0;
+                continue;
+            }
+            xp(i) = x_hi;
+            const double f_hi = (x_hi == x(i)) ? f0 : fn(xp);
+            xp(i) = x_lo;
+            const double f_lo = (x_lo == x(i)) ? f0 : fn(xp);
+            xp(i) = x(i);
+            (*grad_out)(i) = (std::isfinite(f_hi) && std::isfinite(f_lo)) ? ((f_hi - f_lo) / denom) : 0.0;
+        }
+        return f0;
+    };
+    return lbfgsbMinimize(wrapped, initial_x, lower_bounds, upper_bounds, max_iter, gtol, m_history);
+}
+
+NewtonResult dampedNewtonMinimize(
+    const std::function<double(const Eigen::VectorXd&, Eigen::VectorXd*, Eigen::MatrixXd*)>& eval,
+    const Eigen::VectorXd& initial_x,
+    const Eigen::VectorXd& lower_bounds,
+    const Eigen::VectorXd& upper_bounds,
+    int max_iter,
+    double gtol) {
+    NewtonResult res;
+    const Eigen::Index n = initial_x.size();
+    if (n == 0 || !initial_x.allFinite() || max_iter <= 0) return res;
+
+    Eigen::VectorXd x = projectBox(initial_x, lower_bounds, upper_bounds);
+    Eigen::VectorXd g(n);
+    Eigen::MatrixXd H(n, n);
+    double fx = eval(x, &g, &H);
+    if (!std::isfinite(fx) || !g.allFinite() || !H.allFinite()) {
+        res.params = x;
+        res.fval = fx;
+        return res;
+    }
+
+    double pgn = projectedGradInfNorm(x, g, lower_bounds, upper_bounds);
+    int iter = 0;
+    bool converged = (pgn <= gtol);
+
+    for (; iter < max_iter && !converged; ++iter) {
+        // Identify free (non-active-boundary) coordinates
+        std::vector<Eigen::Index> free_idx;
+        free_idx.reserve(static_cast<size_t>(n));
+        for (Eigen::Index i = 0; i < n; ++i) {
+            const bool at_lo = (i < lower_bounds.size() && std::isfinite(lower_bounds(i)) &&
+                                x(i) <= lower_bounds(i) + 1e-12 && g(i) > 0.0);
+            const bool at_hi = (i < upper_bounds.size() && std::isfinite(upper_bounds(i)) &&
+                                x(i) >= upper_bounds(i) - 1e-12 && g(i) < 0.0);
+            if (!at_lo && !at_hi) free_idx.push_back(i);
+        }
+        if (free_idx.empty()) {
+            converged = true;
+            break;
+        }
+
+        const Eigen::Index nf = static_cast<Eigen::Index>(free_idx.size());
+        Eigen::VectorXd gf(nf);
+        Eigen::MatrixXd Hf(nf, nf);
+        for (Eigen::Index a = 0; a < nf; ++a) {
+            gf(a) = g(free_idx[static_cast<size_t>(a)]);
+            for (Eigen::Index b = 0; b < nf; ++b) {
+                Hf(a, b) = 0.5 * (H(free_idx[static_cast<size_t>(a)], free_idx[static_cast<size_t>(b)]) +
+                                  H(free_idx[static_cast<size_t>(b)], free_idx[static_cast<size_t>(a)]));
+            }
+        }
+
+        // Levenberg-Marquardt modified Cholesky damping until strictly positive definite
+        Eigen::VectorXd pf = -gf;
+        double damp = 0.0;
+        const double diag_scale = std::max(1.0, Hf.diagonal().cwiseAbs().maxCoeff());
+        for (int attempt = 0; attempt < 18; ++attempt) {
+            Eigen::MatrixXd Hd = Hf;
+            if (damp > 0.0) Hd.diagonal().array() += damp;
+            Eigen::LLT<Eigen::MatrixXd> llt(Hd);
+            if (llt.info() == Eigen::Success) {
+                Eigen::VectorXd cand = llt.solve(-gf);
+                if (cand.allFinite() && gf.dot(cand) < -1e-14 * gf.norm() * cand.norm()) {
+                    pf = std::move(cand);
+                    break;
+                }
+            }
+            damp = (damp == 0.0) ? (1e-8 * diag_scale) : (damp * 10.0);
+        }
+
+        Eigen::VectorXd p = Eigen::VectorXd::Zero(n);
+        for (Eigen::Index a = 0; a < nf; ++a) {
+            p(free_idx[static_cast<size_t>(a)]) = pf(a);
+        }
+
+        // Projected Armijo backtracking line search
+        double step = 1.0;
+        Eigen::VectorXd x_next = x;
+        double f_next = fx;
+        bool accepted = false;
+        for (int ls = 0; ls < 32; ++ls) {
+            x_next = projectBox(x + step * p, lower_bounds, upper_bounds);
+            const Eigen::VectorXd d = x_next - x;
+            if (d.lpNorm<Eigen::Infinity>() <= 1e-15) break;
+            const double dir_deriv = g.dot(d);
+            if (dir_deriv >= 0.0) {
+                step *= 0.5;
+                continue;
+            }
+            f_next = eval(x_next, nullptr, nullptr);
+            if (std::isfinite(f_next) && f_next <= fx + 1e-4 * dir_deriv) {
+                accepted = true;
+                break;
+            }
+            step *= 0.5;
+        }
+        if (!accepted) {
+            converged = (pgn <= std::max(gtol * 100.0, 1e-5));
+            break;
+        }
+
+        const double rel_df = std::abs(fx - f_next) / std::max(1.0, std::abs(fx));
+        const double step_inf = (x_next - x).lpNorm<Eigen::Infinity>();
+        x = std::move(x_next);
+        fx = eval(x, &g, &H);
+        if (!std::isfinite(fx) || !g.allFinite() || !H.allFinite()) break;
+        pgn = projectedGradInfNorm(x, g, lower_bounds, upper_bounds);
+
+        if (pgn <= gtol || (rel_df < 1e-13 && step_inf < 1e-10)) {
+            converged = true;
+            ++iter;
+            break;
+        }
+    }
+
+    res.params = std::move(x);
+    res.hessian = std::move(H);
+    res.fval = fx;
+    res.proj_grad_norm = pgn;
+    res.iterations = iter;
+    res.converged = converged && std::isfinite(fx) && fx < 1e200;
+    return res;
+}
+
 OlsResult solveOls(const Eigen::MatrixXd& X, const Eigen::VectorXd& y) {
     OlsResult out;
     const Eigen::Index n = X.rows();

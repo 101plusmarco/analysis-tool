@@ -102,7 +102,7 @@ std::vector<FinancialPeriodRow> extractFinancialStatements(const data::Workbook&
     for (size_t i = 0; i < n; ++i) {
         auto& r = rows[i];
         if (period_col && i < period_col->size()) {
-            r.period_label = period_col->raw_values[i];
+            r.period_label = period_col->displayValue(i);
             r.timestamp = period_col->numeric_values[i];
         } else {
             r.period_label = "P" + std::to_string(i + 1);

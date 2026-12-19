@@ -1,10 +1,13 @@
 #include "data/Parsers.h"
 
+#include "quant/ParallelFor.h"
+
 #include <OpenXLSX.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -13,9 +16,195 @@
 #include <unordered_map>
 #include <variant>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace fiskal::data {
 
 namespace {
+
+// Read-only zero-copy OS memory-mapped file view (Win32 MapViewOfFile / POSIX mmap)
+class MappedFileView {
+public:
+    MappedFileView() = default;
+    ~MappedFileView() { close(); }
+
+    MappedFileView(const MappedFileView&) = delete;
+    MappedFileView& operator=(const MappedFileView&) = delete;
+
+    bool open(const std::filesystem::path& path, std::string& err_out) {
+        close();
+#ifdef _WIN32
+        file_handle_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (file_handle_ == INVALID_HANDLE_VALUE) {
+            err_out = "Could not open file for memory mapping: " + path.string();
+            return false;
+        }
+        LARGE_INTEGER sz{};
+        if (!GetFileSizeEx(file_handle_, &sz)) {
+            close();
+            err_out = "Failed to query file size: " + path.string();
+            return false;
+        }
+        size_ = static_cast<size_t>(sz.QuadPart);
+        if (size_ == 0) return true;
+        map_handle_ = CreateFileMappingW(file_handle_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!map_handle_) {
+            close();
+            err_out = "CreateFileMapping failed for: " + path.string();
+            return false;
+        }
+        data_ = static_cast<const char*>(MapViewOfFile(map_handle_, FILE_MAP_READ, 0, 0, 0));
+        if (!data_) {
+            close();
+            err_out = "MapViewOfFile failed for: " + path.string();
+            return false;
+        }
+        return true;
+#else
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) {
+            err_out = "Could not open file for memory mapping: " + path.string();
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd_, &st) != 0) {
+            close();
+            err_out = "Failed to stat file: " + path.string();
+            return false;
+        }
+        size_ = static_cast<size_t>(st.st_size);
+        if (size_ == 0) return true;
+        void* p = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (p == MAP_FAILED) {
+            close();
+            err_out = "mmap failed for: " + path.string();
+            return false;
+        }
+        data_ = static_cast<const char*>(p);
+        return true;
+#endif
+    }
+
+    void close() noexcept {
+#ifdef _WIN32
+        if (data_) { UnmapViewOfFile(data_); data_ = nullptr; }
+        if (map_handle_) { CloseHandle(map_handle_); map_handle_ = nullptr; }
+        if (file_handle_ != INVALID_HANDLE_VALUE) { CloseHandle(file_handle_); file_handle_ = INVALID_HANDLE_VALUE; }
+#else
+        if (data_ && size_ > 0) { ::munmap(const_cast<char*>(data_), size_); data_ = nullptr; }
+        if (fd_ >= 0) { ::close(fd_); fd_ = -1; }
+#endif
+        size_ = 0;
+    }
+
+    std::string_view view() const noexcept {
+        return (data_ && size_ > 0) ? std::string_view(data_, size_) : std::string_view{};
+    }
+    size_t size() const noexcept { return size_; }
+
+private:
+#ifdef _WIN32
+    HANDLE file_handle_ = INVALID_HANDLE_VALUE;
+    HANDLE map_handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+    const char* data_ = nullptr;
+    size_t size_ = 0;
+};
+
+std::string_view stripUtf8BomView(std::string_view s) noexcept {
+    if (s.size() >= 3 &&
+        static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF) {
+        return s.substr(3);
+    }
+    return s;
+}
+
+std::string_view trimView(std::string_view s) noexcept {
+    size_t a = 0;
+    size_t b = s.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+// Fast zero-allocation single-line delimited field splitter (handles quoted fields cleanly)
+void splitLineZeroCopy(std::string_view line, char delim, std::vector<std::string_view>& out) {
+    out.clear();
+    const size_t n = line.size();
+    size_t i = 0;
+    while (i <= n) {
+        if (i < n && line[i] == '"') {
+            ++i;
+            const size_t start = i;
+            while (i < n) {
+                if (line[i] == '"') {
+                    if (i + 1 < n && line[i + 1] == '"') {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                ++i;
+            }
+            out.push_back(line.substr(start, i - start));
+            if (i < n && line[i] == '"') ++i;
+            while (i < n && line[i] != delim) ++i;
+            if (i < n && line[i] == delim) {
+                ++i;
+                if (i == n) {
+                    out.push_back({});
+                    break;
+                }
+            } else {
+                break;
+            }
+        } else {
+            const size_t start = i;
+            while (i < n && line[i] != delim) ++i;
+            out.push_back(trimView(line.substr(start, i - start)));
+            if (i < n && line[i] == delim) {
+                ++i;
+                if (i == n) {
+                    out.push_back({});
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+double parseFastNumericView(std::string_view tok) noexcept {
+    tok = trimView(tok);
+    if (tok.empty()) return std::numeric_limits<double>::quiet_NaN();
+    // Fast IEEE-754 path via std::from_chars (zero heap allocation)
+    const char c0 = tok.front();
+    if ((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' || c0 == '.') {
+        double v = 0.0;
+        const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), v);
+        if (ec == std::errc{} && ptr == tok.data() + tok.size() && std::isfinite(v)) {
+            return v;
+        }
+    }
+    const ParsedNumber pn = parseFinancialNumber(tok);
+    return pn.ok ? pn.value : std::numeric_limits<double>::quiet_NaN();
+}
 
 std::string stripUtf8Bom(std::string_view s) {
     if (s.size() >= 3 &&
@@ -617,6 +806,233 @@ LoadResult parseDelimitedText(std::string_view content,
     return result;
 }
 
+LoadResult parseDelimitedFastParallel(std::string_view raw_view,
+                                      const std::string& source_name,
+                                      char delimiter_override) {
+    LoadResult result;
+    const std::string_view view = stripUtf8BomView(raw_view);
+    if (view.empty()) {
+        result.error = "Input file is empty.";
+        return result;
+    }
+
+    // Detect delimiter from first 64 KB without copying the whole file
+    const std::string_view head_sample = view.substr(0, std::min<size_t>(view.size(), 65536));
+    const char delim = (delimiter_override != '\0') ? delimiter_override : detectDelimiter(head_sample);
+
+    // Extract header + up to 256 sample rows to infer schema & column types cleanly
+    size_t pos = 0;
+    const size_t total_bytes = view.size();
+    auto nextLine = [&](std::string_view& line_out) -> bool {
+        while (pos < total_bytes) {
+            const size_t nl = view.find('\n', pos);
+            const size_t end = (nl == std::string_view::npos) ? total_bytes : nl;
+            std::string_view ln = view.substr(pos, end - pos);
+            pos = (nl == std::string_view::npos) ? total_bytes : (nl + 1);
+            if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+            if (!trimView(ln).empty()) {
+                line_out = ln;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::string_view header_line;
+    if (!nextLine(header_line)) {
+        result.error = "Input file is empty.";
+        return result;
+    }
+    const size_t data_start_offset = pos;
+
+    // Sample first 256 data lines for schema inference
+    std::vector<std::vector<std::string>> sample_rows;
+    sample_rows.reserve(257);
+    std::vector<std::string_view> fields;
+    splitLineZeroCopy(header_line, delim, fields);
+    {
+        std::vector<std::string> hrow;
+        hrow.reserve(fields.size());
+        for (auto f : fields) hrow.emplace_back(f);
+        sample_rows.push_back(std::move(hrow));
+    }
+
+    size_t sample_pos = data_start_offset;
+    int sample_count = 0;
+    while (sample_pos < total_bytes && sample_count < 256) {
+        const size_t nl = view.find('\n', sample_pos);
+        const size_t end = (nl == std::string_view::npos) ? total_bytes : nl;
+        std::string_view ln = view.substr(sample_pos, end - sample_pos);
+        sample_pos = (nl == std::string_view::npos) ? total_bytes : (nl + 1);
+        if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+        if (trimView(ln).empty()) continue;
+
+        // If any sampled line has an unbalanced quote (multi-line quoted cell), bail to RFC-4180 parser
+        size_t q_cnt = 0;
+        for (char ch : ln) if (ch == '"') ++q_cnt;
+        if ((q_cnt & 1u) != 0) {
+            return parseDelimitedText(view, source_name, delim);
+        }
+
+        splitLineZeroCopy(ln, delim, fields);
+        std::vector<std::string> rvec;
+        rvec.reserve(fields.size());
+        for (auto f : fields) rvec.emplace_back(f);
+        sample_rows.push_back(std::move(rvec));
+        ++sample_count;
+    }
+
+    if (sample_rows.size() <= 1) {
+        return parseDelimitedText(view, source_name, delim);
+    }
+
+    // Infer column names, types, and formatting flags from the 256-row sample
+    DataTable schema = buildTableFromRows("Sheet1", sample_rows);
+    if (schema.columns.empty()) {
+        result.error = "Parsed table contains no columns.";
+        return result;
+    }
+    const size_t num_cols = schema.columns.size();
+
+    // Detect date order hint for any Date columns
+    std::vector<DateOrderHint> date_hints(num_cols, DateOrderHint::Auto);
+    for (size_t c = 0; c < num_cols; ++c) {
+        if (schema.columns[c].type == ColumnType::Date) {
+            int first_gt12 = 0, second_gt12 = 0, dot_cnt = 0;
+            for (const auto& s : schema.columns[c].raw_values) {
+                if (s.find('.') != std::string::npos) ++dot_cnt;
+                int a = 0, b = 0, y = 0;
+                if (std::sscanf(s.c_str(), "%d/%d/%d", &a, &b, &y) == 3 ||
+                    std::sscanf(s.c_str(), "%d.%d.%d", &a, &b, &y) == 3) {
+                    if (a > 12 && b <= 12) ++first_gt12;
+                    if (b > 12 && a <= 12) ++second_gt12;
+                }
+            }
+            if (first_gt12 > 0 && second_gt12 == 0) date_hints[c] = DateOrderHint::DMY;
+            else if (second_gt12 > 0 && first_gt12 == 0) date_hints[c] = DateOrderHint::MDY;
+            else if (dot_cnt > 0) date_hints[c] = DateOrderHint::DMY;
+            else date_hints[c] = DateOrderHint::MDY;
+        }
+    }
+
+    // Partition [data_start_offset, total_bytes) along exact newline boundaries for parallel workers
+    const size_t data_bytes = total_bytes - data_start_offset;
+    const size_t num_chunks = std::max<size_t>(
+        1, std::min<size_t>(static_cast<size_t>(quant::hardwareWorkerCount()) * 2, data_bytes / 65536 + 1));
+
+    std::vector<size_t> chunk_bounds;
+    chunk_bounds.reserve(num_chunks + 1);
+    chunk_bounds.push_back(data_start_offset);
+    for (size_t k = 1; k < num_chunks; ++k) {
+        const size_t approx = data_start_offset + (data_bytes * k) / num_chunks;
+        if (approx <= chunk_bounds.back()) continue;
+        const size_t nl = view.find('\n', approx);
+        if (nl == std::string_view::npos || nl + 1 >= total_bytes) break;
+        chunk_bounds.push_back(nl + 1);
+    }
+    chunk_bounds.push_back(total_bytes);
+    const size_t actual_chunks = chunk_bounds.size() - 1;
+
+    struct ChunkColumns {
+        std::vector<std::vector<double>> num_cols;
+        std::vector<std::vector<std::string>> txt_cols;
+        size_t rows = 0;
+    };
+    std::vector<ChunkColumns> chunks(actual_chunks);
+
+    // Multi-core parallel parse directly from zero-copy memory-mapped view into compact columnar vectors
+    quant::parallelFor(0, actual_chunks, [&](size_t ci) {
+        auto& cc = chunks[ci];
+        cc.num_cols.resize(num_cols);
+        cc.txt_cols.resize(num_cols);
+        const size_t b0 = chunk_bounds[ci];
+        const size_t b1 = chunk_bounds[ci + 1];
+        const size_t est_rows = std::max<size_t>(16, (b1 - b0) / 40);
+        for (size_t c = 0; c < num_cols; ++c) {
+            if (schema.columns[c].type == ColumnType::Text) cc.txt_cols[c].reserve(est_rows);
+            else cc.num_cols[c].reserve(est_rows);
+        }
+
+        std::vector<std::string_view> row_fields;
+        row_fields.reserve(num_cols + 4);
+        size_t p = b0;
+        const double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+        while (p < b1) {
+            const size_t nl = view.find('\n', p);
+            const size_t end = (nl == std::string_view::npos || nl > b1) ? b1 : nl;
+            std::string_view ln = view.substr(p, end - p);
+            p = (end < b1) ? (end + 1) : b1;
+            if (!ln.empty() && ln.back() == '\r') ln.remove_suffix(1);
+            if (trimView(ln).empty()) continue;
+
+            splitLineZeroCopy(ln, delim, row_fields);
+            for (size_t c = 0; c < num_cols; ++c) {
+                const std::string_view cell = (c < row_fields.size()) ? row_fields[c] : std::string_view{};
+                const ColumnType ct = schema.columns[c].type;
+                if (ct == ColumnType::Numeric) {
+                    cc.num_cols[c].push_back(parseFastNumericView(cell));
+                } else if (ct == ColumnType::Date) {
+                    if (auto ts = parseDateString(cell, date_hints[c])) {
+                        cc.num_cols[c].push_back(*ts);
+                    } else {
+                        const double ser = parseFastNumericView(cell);
+                        if (std::isfinite(ser) && ser >= 20000.0 && ser <= 60000.0) {
+                            cc.num_cols[c].push_back(excelSerialToUtcTimestamp(ser));
+                        } else {
+                            cc.num_cols[c].push_back(kNaN);
+                        }
+                    }
+                } else {
+                    cc.txt_cols[c].emplace_back(cell);
+                }
+            }
+            ++cc.rows;
+        }
+    });
+
+    size_t total_rows = 0;
+    for (const auto& cc : chunks) total_rows += cc.rows;
+    if (total_rows == 0) {
+        result.error = "Parsed table contains no data rows.";
+        return result;
+    }
+
+    DataTable table;
+    table.name = "Sheet1";
+    table.columns.resize(num_cols);
+    for (size_t c = 0; c < num_cols; ++c) {
+        auto& dst = table.columns[c];
+        dst.name = schema.columns[c].name;
+        dst.type = schema.columns[c].type;
+        dst.role = schema.columns[c].role;
+        dst.is_percent_formatted = schema.columns[c].is_percent_formatted;
+        dst.is_currency_formatted = schema.columns[c].is_currency_formatted;
+
+        if (dst.type == ColumnType::Text) {
+            dst.compact_storage = false;
+            dst.numeric_values.assign(total_rows, std::numeric_limits<double>::quiet_NaN());
+            dst.raw_values.reserve(total_rows);
+            for (auto& cc : chunks) {
+                for (auto& s : cc.txt_cols[c]) dst.raw_values.push_back(std::move(s));
+            }
+        } else {
+            // Compact zero-string columnar storage: 8 bytes/cell instead of 40+ bytes/cell
+            dst.compact_storage = true;
+            dst.numeric_values.reserve(total_rows);
+            for (const auto& cc : chunks) {
+                dst.numeric_values.insert(dst.numeric_values.end(), cc.num_cols[c].begin(), cc.num_cols[c].end());
+            }
+        }
+    }
+
+    table.assignDefaultRoles();
+    result.workbook.source_name = source_name;
+    result.workbook.sheets.push_back(std::move(table));
+    result.workbook.active_sheet_index = 0;
+    return result;
+}
+
 LoadResult parseJsonText(std::string_view content,
                          const std::string& source_name) {
     LoadResult result;
@@ -769,6 +1185,28 @@ LoadResult loadWorkbookFromFile(const std::string& filepath) {
 
     if (ext == ".xlsx") {
         return loadXlsxFile(filepath);
+    }
+
+    // Zero-copy OS memory-mapped ingestion for delimited files (.csv / .tsv / .txt)
+    if (ext != ".json") {
+        MappedFileView mapped;
+        std::string map_err;
+        if (mapped.open(p, map_err)) {
+            if (mapped.size() == 0) {
+                result.error = "Input file is empty.";
+                return result;
+            }
+            const char delim_override = (ext == ".tsv") ? '\t' : '\0';
+            if (mapped.size() >= 256 * 1024) {
+                result = parseDelimitedFastParallel(mapped.view(), filename, delim_override);
+            } else {
+                result = parseDelimitedText(mapped.view(), filename, delim_override);
+            }
+            if (result.ok()) {
+                result.workbook.source_path = filepath;
+            }
+            return result;
+        }
     }
 
     std::ifstream ifs(p, std::ios::binary);

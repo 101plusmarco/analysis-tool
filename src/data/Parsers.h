@@ -19,6 +19,12 @@ LoadResult parseDelimitedText(std::string_view content,
                               const std::string& source_name,
                               char delimiter_override = '\0');
 
+// Zero-copy parallel streaming CSV/TSV parser producing compact columnar storage
+// (omits per-cell raw strings on Numeric/Date columns for massive files).
+LoadResult parseDelimitedFastParallel(std::string_view view,
+                                      const std::string& source_name,
+                                      char delimiter_override = '\0');
+
 LoadResult parseJsonText(std::string_view content,
                          const std::string& source_name);
 

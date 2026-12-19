@@ -506,6 +506,31 @@ std::optional<double> parseDateString(std::string_view token, DateOrderHint hint
     return std::nullopt;
 }
 
+std::string Column::displayValue(size_t row) const {
+    if (row < raw_values.size()) {
+        return raw_values[row];
+    }
+    if (row >= numeric_values.size()) return {};
+    const double v = numeric_values[row];
+    if (!std::isfinite(v)) return {};
+    if (type == ColumnType::Date) {
+        return formatUtcDate(v);
+    }
+    if (type == ColumnType::Numeric) {
+        char buf[64];
+        if (is_percent_formatted) {
+            std::snprintf(buf, sizeof(buf), "%.2f%%", v * 100.0);
+        } else if (is_currency_formatted) {
+            if (v < 0.0) std::snprintf(buf, sizeof(buf), "-$%.2f", -v);
+            else std::snprintf(buf, sizeof(buf), "$%.2f", v);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.6g", v);
+        }
+        return std::string(buf);
+    }
+    return {};
+}
+
 size_t Column::missingCount() const noexcept {
     if (type == ColumnType::Text) {
         size_t missing = 0;
@@ -522,13 +547,14 @@ size_t Column::missingCount() const noexcept {
 }
 
 double Column::missingRatio() const noexcept {
-    if (raw_values.empty()) return 0.0;
-    return static_cast<double>(missingCount()) / static_cast<double>(raw_values.size());
+    const size_t n = size();
+    if (n == 0) return 0.0;
+    return static_cast<double>(missingCount()) / static_cast<double>(n);
 }
 
 size_t DataTable::rowCount() const noexcept {
     if (columns.empty()) return 0;
-    return columns.front().raw_values.size();
+    return columns.front().size();
 }
 
 int DataTable::findColumnIndex(std::string_view col_name) const noexcept {

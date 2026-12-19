@@ -12,15 +12,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-double sigmoid(double x) noexcept {
-    if (x >= 0.0) {
-        const double z = std::exp(-x);
-        return 1.0 / (1.0 + z);
-    }
-    const double z = std::exp(x);
-    return z / (1.0 + z);
-}
-
 double quantileSorted(const std::vector<double>& s, double p) {
     if (s.empty()) return 0.0;
     const double pos = std::clamp(p, 0.0, 1.0) * static_cast<double>(s.size() - 1);
@@ -226,45 +217,104 @@ VolatilityModelResult fitGarch11(const std::vector<double>& returns,
     }
     sample_var = std::max(sample_var / static_cast<double>(n), 1e-12);
 
-    // Unconstrained mapping:
-    // p0 -> persistence P in (0.05, 0.996)
-    // p1 -> alpha share s in (0.01, 0.95): alpha = P * s, beta = P * (1 - s)
-    // p2 -> log(omega / (sample_var * (1 - P))) around 0 (variance-targeting anchor)
-    auto unpack = [&](const std::vector<double>& par, double& omega, double& alpha, double& beta) {
-        const double pers = 0.05 + 0.946 * sigmoid(par[0]);
-        const double share = 0.01 + 0.94 * sigmoid(par[1]);
-        alpha = pers * share;
-        beta = pers * (1.0 - share);
-        const double scale = std::exp(std::clamp(par[2], -4.0, 4.0));
-        omega = std::max(1e-14, sample_var * (1.0 - pers) * scale);
-    };
+    // Exact Gaussian GARCH(1,1) / GJR-GARCH(1,1) NLL + analytic gradient + analytic Hessian
+    // plus Bollerslev-Wooldridge QML standard errors via Damped Newton (with L-BFGS-B fallback).
+    const double s2 = sample_var;
+    const Eigen::Vector3d d_scale(s2, 1.0, 1.0);
+    const Eigen::Vector3d lb(1e-7, 1e-6, 1e-6);
+    const Eigen::Vector3d ub(2.5, 0.98, 0.995);
 
-    auto evalNll = [&](const std::vector<double>& par) -> double {
-        double omega = 0.0, alpha = 0.0, beta = 0.0;
-        unpack(par, omega, alpha, beta);
-        double h2 = sample_var;
-        double nll = 0.0;
-        for (size_t t = 0; t < n; ++t) {
-            if (t > 0) {
-                h2 = omega + alpha * eps[t - 1] * eps[t - 1] + beta * h2;
-            }
-            if (!std::isfinite(h2) || h2 <= 1e-16) return 1e250;
-            nll += 0.5 * (std::log(2.0 * kPi * h2) + (eps[t] * eps[t]) / h2);
+    auto evalScaled = [&](const Eigen::VectorXd& u, Eigen::VectorXd* g_out, Eigen::MatrixXd* h_out) -> double {
+        if (u.size() != 3 || !u.allFinite()) return std::numeric_limits<double>::quiet_NaN();
+        const double pers = u(1) + u(2);
+        if (u(0) <= 1e-9 || u(1) < 0.0 || u(2) < 0.0 || pers >= 0.998) {
+            return std::numeric_limits<double>::quiet_NaN();
         }
-        return std::isfinite(nll) ? nll : 1e250;
+        Eigen::VectorXd theta(3);
+        theta(0) = u(0) * s2;
+        theta(1) = u(1);
+        theta(2) = u(2);
+        Eigen::VectorXd g_nat;
+        Eigen::MatrixXd h_nat;
+        const double nll = evaluateGarchNllDerivatives(
+            eps, sample_var, theta, false,
+            g_out ? &g_nat : nullptr,
+            h_out ? &h_nat : nullptr,
+            nullptr);
+        if (!std::isfinite(nll)) return std::numeric_limits<double>::quiet_NaN();
+        if (g_out) *g_out = d_scale.cwiseProduct(g_nat);
+        if (h_out) *h_out = d_scale.asDiagonal() * h_nat * d_scale.asDiagonal();
+        return nll;
     };
 
-    // Start near classic financial GARCH: pers ~ 0.94, alpha ~ 0.08, beta ~ 0.86
-    const std::vector<double> init = {2.5, -2.3, 0.0};
-    const std::vector<double> step = {0.7, 0.7, 0.4};
-    const auto opt = nelderMeadMinimize(evalNll, init, step, 600, 1e-7);
+    // Multi-start seed selection across typical financial regimes
+    const std::vector<Eigen::Vector3d> seeds = {
+        Eigen::Vector3d(0.06, 0.08, 0.86),
+        Eigen::Vector3d(0.03, 0.05, 0.92),
+        Eigen::Vector3d(0.15, 0.16, 0.70),
+        Eigen::Vector3d(0.35, 0.12, 0.50)
+    };
+    Eigen::VectorXd best_u = seeds[0];
+    double best_seed_nll = std::numeric_limits<double>::infinity();
+    for (const auto& s : seeds) {
+        const double v = evalScaled(s, nullptr, nullptr);
+        if (std::isfinite(v) && v < best_seed_nll) {
+            best_seed_nll = v;
+            best_u = s;
+        }
+    }
 
-    double omega = 0.0, alpha = 0.0, beta = 0.0;
-    unpack(opt.params, omega, alpha, beta);
-    const double nll = evalNll(opt.params);
-    if (!std::isfinite(nll) || nll >= 1e200) {
+    const auto newt = dampedNewtonMinimize(evalScaled, best_u, lb, ub, 60, 1e-7);
+    Eigen::VectorXd u_opt = newt.params;
+    double nll = newt.fval;
+    res.solver_name = "Damped Newton (Analytic Hessian)";
+    res.solver_iterations = newt.iterations;
+
+    if (!std::isfinite(nll) || nll >= 1e200 || !newt.converged) {
+        auto evalGradOnly = [&](const Eigen::VectorXd& u, Eigen::VectorXd* g_out) -> double {
+            return evalScaled(u, g_out, nullptr);
+        };
+        const auto lbf = lbfgsbMinimize(evalGradOnly, std::isfinite(nll) ? u_opt : best_u, lb, ub, 160, 1e-7);
+        if (std::isfinite(lbf.fval) && (!std::isfinite(nll) || lbf.fval < nll)) {
+            u_opt = lbf.params;
+            nll = lbf.fval;
+            res.solver_name = "L-BFGS-B (Analytic Gradient)";
+            res.solver_iterations = lbf.iterations;
+        }
+    }
+
+    if (!std::isfinite(nll) || nll >= 1e200 || u_opt.size() != 3) {
         res.error = "GARCH(1,1) MLE did not converge.";
         return res;
+    }
+
+    const double omega = std::max(1e-14, u_opt(0) * s2);
+    const double alpha = u_opt(1);
+    const double beta = u_opt(2);
+
+    // Compute exact Bollerslev-Wooldridge QML robust standard errors from the analytic Hessian
+    {
+        Eigen::VectorXd theta(3);
+        theta << omega, alpha, beta;
+        Eigen::VectorXd g_nat;
+        Eigen::MatrixXd h_nat, opg_nat;
+        evaluateGarchNllDerivatives(eps, sample_var, theta, false, &g_nat, &h_nat, &opg_nat);
+        Eigen::MatrixXd h_u = d_scale.asDiagonal() * h_nat * d_scale.asDiagonal();
+        Eigen::MatrixXd j_u = d_scale.asDiagonal() * opg_nat * d_scale.asDiagonal();
+        h_u = 0.5 * (h_u + h_u.transpose());
+        Eigen::LDLT<Eigen::MatrixXd> ldlt(h_u);
+        if (ldlt.info() == Eigen::Success && ldlt.isPositive()) {
+            Eigen::MatrixXd h_inv = ldlt.solve(Eigen::MatrixXd::Identity(3, 3));
+            Eigen::MatrixXd cov_u = h_inv * j_u * h_inv;
+            if (!cov_u.allFinite() || cov_u.diagonal().minCoeff() <= 0.0) {
+                cov_u = h_inv; // Pure Fisher Information fallback
+            }
+            if (cov_u.allFinite()) {
+                if (cov_u(0, 0) > 0.0) res.se_omega = std::sqrt(cov_u(0, 0)) * s2;
+                if (cov_u(1, 1) > 0.0) res.se_alpha = std::sqrt(cov_u(1, 1));
+                if (cov_u(2, 2) > 0.0) res.se_beta = std::sqrt(cov_u(2, 2));
+            }
+        }
     }
 
     res.mu = mean;
@@ -348,50 +398,104 @@ VolatilityModelResult fitGjrGarch11(const std::vector<double>& returns,
     }
     sample_var = std::max(sample_var / static_cast<double>(n), 1e-12);
 
-    // Parameterization ensuring stationarity: alpha + 0.5*gamma + beta = pers < 0.996
-    // par[0] -> persistence P in (0.05, 0.996)
-    // par[1] -> shock_share u in (0.01, 0.90): (alpha + 0.5*gamma) = P * u, beta = P * (1 - u)
-    // par[2] -> leverage fraction f in (0.0, 0.95): 0.5*gamma = f * (P*u), alpha = (1 - f) * (P*u)
-    // par[3] -> log(omega scale)
-    auto unpack = [&](const std::vector<double>& par, double& omega, double& alpha, double& gamma, double& beta) {
-        const double pers = 0.05 + 0.946 * sigmoid(par[0]);
-        const double u = 0.01 + 0.89 * sigmoid(par[1]);
-        const double f = 0.95 * sigmoid(par[2]);
-        const double shock_tot = pers * u;
-        alpha = shock_tot * (1.0 - f);
-        gamma = 2.0 * shock_tot * f;
-        beta = pers * (1.0 - u);
-        const double scale = std::exp(std::clamp(par[3], -4.0, 4.0));
-        omega = std::max(1e-14, sample_var * (1.0 - pers) * scale);
-    };
+    const double s2 = sample_var;
+    const Eigen::Vector4d d_scale(s2, 1.0, 1.0, 1.0);
+    const Eigen::Vector4d lb(1e-7, 1e-6, 0.0, 1e-6);
+    const Eigen::Vector4d ub(2.5, 0.95, 0.95, 0.995);
 
-    auto evalNll = [&](const std::vector<double>& par) -> double {
-        double omega = 0.0, alpha = 0.0, gamma = 0.0, beta = 0.0;
-        unpack(par, omega, alpha, gamma, beta);
-        double h2 = sample_var;
-        double nll = 0.0;
-        for (size_t t = 0; t < n; ++t) {
-            if (t > 0) {
-                const double e_prev = eps[t - 1];
-                const double ind = (e_prev < 0.0) ? 1.0 : 0.0;
-                h2 = omega + (alpha + gamma * ind) * e_prev * e_prev + beta * h2;
-            }
-            if (!std::isfinite(h2) || h2 <= 1e-16) return 1e250;
-            nll += 0.5 * (std::log(2.0 * kPi * h2) + (eps[t] * eps[t]) / h2);
+    auto evalScaled = [&](const Eigen::VectorXd& u, Eigen::VectorXd* g_out, Eigen::MatrixXd* h_out) -> double {
+        if (u.size() != 4 || !u.allFinite()) return std::numeric_limits<double>::quiet_NaN();
+        const double pers = u(1) + 0.5 * u(2) + u(3);
+        if (u(0) <= 1e-9 || u(1) < 0.0 || u(2) < 0.0 || u(3) < 0.0 || pers >= 0.998) {
+            return std::numeric_limits<double>::quiet_NaN();
         }
-        return std::isfinite(nll) ? nll : 1e250;
+        Eigen::VectorXd theta(4);
+        theta(0) = u(0) * s2;
+        theta(1) = u(1);
+        theta(2) = u(2);
+        theta(3) = u(3);
+        Eigen::VectorXd g_nat;
+        Eigen::MatrixXd h_nat;
+        const double nll = evaluateGarchNllDerivatives(
+            eps, sample_var, theta, true,
+            g_out ? &g_nat : nullptr,
+            h_out ? &h_nat : nullptr,
+            nullptr);
+        if (!std::isfinite(nll)) return std::numeric_limits<double>::quiet_NaN();
+        if (g_out) *g_out = d_scale.cwiseProduct(g_nat);
+        if (h_out) *h_out = d_scale.asDiagonal() * h_nat * d_scale.asDiagonal();
+        return nll;
     };
 
-    const std::vector<double> init = {2.4, -2.0, 0.2, 0.0};
-    const std::vector<double> step = {0.7, 0.7, 0.8, 0.4};
-    const auto opt = nelderMeadMinimize(evalNll, init, step, 700, 1e-7);
+    const std::vector<Eigen::Vector4d> seeds = {
+        Eigen::Vector4d(0.06, 0.04, 0.08, 0.86),
+        Eigen::Vector4d(0.04, 0.03, 0.06, 0.90),
+        Eigen::Vector4d(0.15, 0.08, 0.14, 0.70),
+        Eigen::Vector4d(0.30, 0.08, 0.05, 0.55)
+    };
+    Eigen::VectorXd best_u = seeds[0];
+    double best_seed_nll = std::numeric_limits<double>::infinity();
+    for (const auto& s : seeds) {
+        const double v = evalScaled(s, nullptr, nullptr);
+        if (std::isfinite(v) && v < best_seed_nll) {
+            best_seed_nll = v;
+            best_u = s;
+        }
+    }
 
-    double omega = 0.0, alpha = 0.0, gamma = 0.0, beta = 0.0;
-    unpack(opt.params, omega, alpha, gamma, beta);
-    const double nll = evalNll(opt.params);
-    if (!std::isfinite(nll) || nll >= 1e200) {
+    const auto newt = dampedNewtonMinimize(evalScaled, best_u, lb, ub, 70, 1e-7);
+    Eigen::VectorXd u_opt = newt.params;
+    double nll = newt.fval;
+    res.solver_name = "Damped Newton (Analytic Hessian)";
+    res.solver_iterations = newt.iterations;
+
+    if (!std::isfinite(nll) || nll >= 1e200 || !newt.converged) {
+        auto evalGradOnly = [&](const Eigen::VectorXd& u, Eigen::VectorXd* g_out) -> double {
+            return evalScaled(u, g_out, nullptr);
+        };
+        const auto lbf = lbfgsbMinimize(evalGradOnly, std::isfinite(nll) ? u_opt : best_u, lb, ub, 180, 1e-7);
+        if (std::isfinite(lbf.fval) && (!std::isfinite(nll) || lbf.fval < nll)) {
+            u_opt = lbf.params;
+            nll = lbf.fval;
+            res.solver_name = "L-BFGS-B (Analytic Gradient)";
+            res.solver_iterations = lbf.iterations;
+        }
+    }
+
+    if (!std::isfinite(nll) || nll >= 1e200 || u_opt.size() != 4) {
         res.error = "GJR-GARCH(1,1) MLE did not converge.";
         return res;
+    }
+
+    const double omega = std::max(1e-14, u_opt(0) * s2);
+    const double alpha = u_opt(1);
+    const double gamma = u_opt(2);
+    const double beta = u_opt(3);
+
+    // Bollerslev-Wooldridge QML robust standard errors from the exact analytic Hessian
+    {
+        Eigen::VectorXd theta(4);
+        theta << omega, alpha, gamma, beta;
+        Eigen::VectorXd g_nat;
+        Eigen::MatrixXd h_nat, opg_nat;
+        evaluateGarchNllDerivatives(eps, sample_var, theta, true, &g_nat, &h_nat, &opg_nat);
+        Eigen::MatrixXd h_u = d_scale.asDiagonal() * h_nat * d_scale.asDiagonal();
+        Eigen::MatrixXd j_u = d_scale.asDiagonal() * opg_nat * d_scale.asDiagonal();
+        h_u = 0.5 * (h_u + h_u.transpose());
+        Eigen::LDLT<Eigen::MatrixXd> ldlt(h_u);
+        if (ldlt.info() == Eigen::Success && ldlt.isPositive()) {
+            Eigen::MatrixXd h_inv = ldlt.solve(Eigen::MatrixXd::Identity(4, 4));
+            Eigen::MatrixXd cov_u = h_inv * j_u * h_inv;
+            if (!cov_u.allFinite() || cov_u.diagonal().minCoeff() <= 0.0) {
+                cov_u = h_inv;
+            }
+            if (cov_u.allFinite()) {
+                if (cov_u(0, 0) > 0.0) res.se_omega = std::sqrt(cov_u(0, 0)) * s2;
+                if (cov_u(1, 1) > 0.0) res.se_alpha = std::sqrt(cov_u(1, 1));
+                if (cov_u(2, 2) > 0.0) res.se_gamma = std::sqrt(cov_u(2, 2));
+                if (cov_u(3, 3) > 0.0) res.se_beta = std::sqrt(cov_u(3, 3));
+            }
+        }
     }
 
     res.mu = mean;
@@ -447,6 +551,98 @@ VolatilityModelResult fitGjrGarch11(const std::vector<double>& returns,
     res.bic = std::log(static_cast<double>(n)) * 5.0 + 2.0 * nll;
     res.converged = true;
     return res;
+}
+
+double evaluateGarchNllDerivatives(const std::vector<double>& eps,
+                                   double h0,
+                                   const Eigen::VectorXd& theta,
+                                   bool is_gjr,
+                                   Eigen::VectorXd* grad_out,
+                                   Eigen::MatrixXd* hess_out,
+                                   Eigen::MatrixXd* opg_out) {
+    const Eigen::Index dim = is_gjr ? 4 : 3;
+    const size_t n = eps.size();
+    if (n == 0 || theta.size() != dim || !theta.allFinite() || !std::isfinite(h0) || h0 <= 1e-18) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    const double omega = theta(0);
+    const double alpha = theta(1);
+    const double gamma = is_gjr ? theta(2) : 0.0;
+    const double beta = is_gjr ? theta(3) : theta(2);
+    const Eigen::Index beta_idx = is_gjr ? 3 : 2;
+
+    if (omega <= 0.0 || alpha < 0.0 || gamma < 0.0 || beta < 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    const bool need_g = (grad_out != nullptr) || (hess_out != nullptr) || (opg_out != nullptr);
+    const bool need_h = (hess_out != nullptr);
+
+    Eigen::VectorXd grad = Eigen::VectorXd::Zero(dim);
+    Eigen::MatrixXd hess = Eigen::MatrixXd::Zero(dim, dim);
+    Eigen::MatrixXd opg = Eigen::MatrixXd::Zero(dim, dim);
+
+    // Exact recursive sensitivities: dh = d(h_t)/d(theta), d2h = d^2(h_t)/(d theta d theta^T)
+    Eigen::VectorXd dh = Eigen::VectorXd::Zero(dim);
+    Eigen::MatrixXd d2h = Eigen::MatrixXd::Zero(dim, dim);
+
+    double h2 = h0;
+    double nll = 0.0;
+
+    for (size_t t = 0; t < n; ++t) {
+        if (t > 0) {
+            const double ep = eps[t - 1];
+            const double ep2 = ep * ep;
+            const double ind = (is_gjr && ep < 0.0) ? 1.0 : 0.0;
+            const double h_prev = h2;
+
+            if (need_h) {
+                // d^2(h_t)/d(theta_i)d(theta_j) = beta * d^2(h_{t-1}) + delta_{i,beta}*dh_j + delta_{j,beta}*dh_i
+                d2h *= beta;
+                for (Eigen::Index j = 0; j < dim; ++j) {
+                    d2h(beta_idx, j) += dh(j);
+                    d2h(j, beta_idx) += dh(j);
+                }
+            }
+            if (need_g) {
+                Eigen::VectorXd dh_next = beta * dh;
+                dh_next(0) += 1.0;
+                dh_next(1) += ep2;
+                if (is_gjr) dh_next(2) += ind * ep2;
+                dh_next(beta_idx) += h_prev;
+                dh = dh_next;
+            }
+            h2 = omega + (alpha + gamma * ind) * ep2 + beta * h_prev;
+        }
+
+        if (!std::isfinite(h2) || h2 <= 1e-16) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        const double e2 = eps[t] * eps[t];
+        nll += 0.5 * (std::log(2.0 * kPi * h2) + e2 / h2);
+
+        if (need_g) {
+            const double inv_h = 1.0 / h2;
+            const double inv_h2 = inv_h * inv_h;
+            const double dl_dh = 0.5 * (h2 - e2) * inv_h2;
+            const Eigen::VectorXd score_t = dl_dh * dh;
+            grad.noalias() += score_t;
+            if (opg_out) {
+                opg.noalias() += score_t * score_t.transpose();
+            }
+            if (need_h) {
+                const double d2l_dh2 = 0.5 * (2.0 * e2 - h2) * inv_h2 * inv_h;
+                hess.noalias() += d2l_dh2 * (dh * dh.transpose()) + dl_dh * d2h;
+            }
+        }
+    }
+
+    if (!std::isfinite(nll)) return std::numeric_limits<double>::quiet_NaN();
+    if (grad_out) *grad_out = grad;
+    if (hess_out) *hess_out = 0.5 * (hess + hess.transpose());
+    if (opg_out) *opg_out = opg;
+    return nll;
 }
 
 } // namespace fiskal::quant

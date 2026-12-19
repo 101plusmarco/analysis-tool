@@ -112,7 +112,7 @@ bool exportTableToCsv(const DataTable& table,
                 } else if (col.type == ColumnType::Date && std::isfinite(col.numeric_values[r])) {
                     ofs << formatUtcDateTime(col.numeric_values[r]);
                 } else {
-                    ofs << escapeCsvCell(col.raw_values[r]);
+                    ofs << escapeCsvCell(col.displayValue(r));
                 }
             }
             ofs << "\n";
@@ -217,8 +217,11 @@ bool exportReportToXlsx(const DataTable& table,
                     ws_data.cell(xl_row, xl_col).value() = col.numeric_values[row];
                 } else if (col.type == ColumnType::Date && std::isfinite(col.numeric_values[row])) {
                     ws_data.cell(xl_row, xl_col).value() = formatUtcDateTime(col.numeric_values[row]);
-                } else if (!col.raw_values[row].empty()) {
-                    ws_data.cell(xl_row, xl_col).value() = col.raw_values[row];
+                } else {
+                    const std::string cell = col.displayValue(row);
+                    if (!cell.empty()) {
+                        ws_data.cell(xl_row, xl_col).value() = cell;
+                    }
                 }
             }
         }

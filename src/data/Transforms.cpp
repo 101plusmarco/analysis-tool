@@ -32,6 +32,10 @@ std::string formatNumericCell(double v, bool is_percent, bool is_currency) {
 }
 
 void syncRawValuesFromNumeric(Column& col) {
+    if (col.compact_storage && col.type != ColumnType::Text) {
+        col.raw_values.clear();
+        return;
+    }
     const size_t n = col.numeric_values.size();
     col.raw_values.resize(n);
     if (col.type == ColumnType::Date) {
@@ -286,14 +290,19 @@ DataTable joinTablesOnDate(const DataTable& left,
             dst.role = is_right && sc.role == ColumnRole::Target ? ColumnRole::Feature : sc.role;
             dst.is_percent_formatted = sc.is_percent_formatted;
             dst.is_currency_formatted = sc.is_currency_formatted;
+            dst.compact_storage = sc.compact_storage;
             dst.numeric_values.assign(joined_rows.size(), kNaN);
-            dst.raw_values.resize(joined_rows.size());
+            if (!dst.compact_storage || dst.type == ColumnType::Text) {
+                dst.raw_values.resize(joined_rows.size());
+            }
 
             for (size_t i = 0; i < joined_rows.size(); ++i) {
                 const int src_row = is_right ? joined_rows[i].right_row : joined_rows[i].left_row;
                 if (src_row >= 0 && static_cast<size_t>(src_row) < sc.size()) {
                     dst.numeric_values[i] = sc.numeric_values[static_cast<size_t>(src_row)];
-                    dst.raw_values[i] = sc.raw_values[static_cast<size_t>(src_row)];
+                    if (!dst.raw_values.empty()) {
+                        dst.raw_values[i] = sc.displayValue(static_cast<size_t>(src_row));
+                    }
                 }
             }
             out.columns.push_back(std::move(dst));
@@ -340,11 +349,13 @@ DataTable applyImputation(const DataTable& input, ImputationMethod method) {
             dst.role = src.role;
             dst.is_percent_formatted = src.is_percent_formatted;
             dst.is_currency_formatted = src.is_currency_formatted;
+            dst.compact_storage = src.compact_storage;
             dst.numeric_values.reserve(keep_rows.size());
-            dst.raw_values.reserve(keep_rows.size());
+            const bool keep_raw = !src.compact_storage || src.type == ColumnType::Text;
+            if (keep_raw) dst.raw_values.reserve(keep_rows.size());
             for (size_t r : keep_rows) {
                 dst.numeric_values.push_back(src.numeric_values[r]);
-                dst.raw_values.push_back(src.raw_values[r]);
+                if (keep_raw) dst.raw_values.push_back(src.displayValue(r));
             }
             out.columns.push_back(std::move(dst));
         }
@@ -532,8 +543,9 @@ DataTable applyResampling(const DataTable& input, ResampleFrequency freq, Resamp
             } else {
                 // Keep last non-empty value for text or auxiliary date columns
                 for (auto it = bucket.row_indices.rbegin(); it != bucket.row_indices.rend(); ++it) {
-                    if (!src.raw_values[*it].empty()) {
-                        dst.raw_values[out_r] = src.raw_values[*it];
+                    const std::string val_str = src.displayValue(*it);
+                    if (!val_str.empty()) {
+                        dst.raw_values[out_r] = val_str;
                         dst.numeric_values[out_r] = src.numeric_values[*it];
                         break;
                     }
