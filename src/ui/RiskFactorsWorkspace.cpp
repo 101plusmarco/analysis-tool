@@ -82,6 +82,15 @@ void drawPerformanceDrawdownTab(const AppState& state) {
                                  rk.ret_x.data(), pm.benchmark_curve.data(),
                                  static_cast<int>(rk.ret_x.size()), bm_s);
             }
+
+            std::vector<HoverSeries> hs;
+            hs.push_back({rk.target_name.c_str(), pm.equity_curve.data(), pm.equity_curve.size(),
+                          ThemePalette::Cobalt, "$", "", 3, nullptr});
+            if (pm.benchmark_curve.size() == rk.ret_x.size()) {
+                hs.push_back({rk.benchmark_col_name.c_str(), pm.benchmark_curve.data(), pm.benchmark_curve.size(),
+                              ThemePalette::TextSecondary, "$", "", 3, nullptr});
+            }
+            drawPlotHoverDots(rk.ret_x.data(), rk.ret_x.size(), hs, rk.has_date_x, rk.has_date_x ? nullptr : "Period", "", 0);
         }
         ImPlot::EndPlot();
     }
@@ -105,6 +114,10 @@ void drawPerformanceDrawdownTab(const AppState& state) {
             line_s.LineColor = ThemePalette::CoralRose;
             line_s.LineWeight = lw * 0.9f;
             ImPlot::PlotLine("Drawdown", rk.ret_x.data(), dd_pct.data(), static_cast<int>(dd_pct.size()), line_s);
+
+            drawPlotHoverDots(rk.ret_x.data(), rk.ret_x.size(),
+                              {{"Drawdown", dd_pct.data(), dd_pct.size(), ThemePalette::CoralRose, "", "%", 2, nullptr}},
+                              rk.has_date_x, rk.has_date_x ? nullptr : "Period", "", 0);
         }
         ImPlot::EndPlot();
     }
@@ -159,8 +172,10 @@ void drawTailRiskTab(const AppState& state) {
     if (beginInteractivePlot("Period Loss Distribution (-Return %) & EVT Peaks-Over-Threshold GPD Fit",
                           ImVec2(-1.0f, plot_h), ImPlotFlags_Crosshairs)) {
         ImPlot::SetupAxes("Period Loss (%)", "Density", ImPlotAxisFlags_None, ImPlotAxisFlags_None);
+        std::vector<double> hx, hy, gx, gy;
         if (!tr.loss_hist_x.empty()) {
-            std::vector<double> hx(tr.loss_hist_x.size()), hy(tr.loss_hist_density.size());
+            hx.resize(tr.loss_hist_x.size());
+            hy.resize(tr.loss_hist_density.size());
             for (size_t i = 0; i < hx.size(); ++i) {
                 hx[i] = tr.loss_hist_x[i] * 100.0;
                 hy[i] = tr.loss_hist_density[i] / 100.0;
@@ -173,7 +188,8 @@ void drawTailRiskTab(const AppState& state) {
                              static_cast<int>(hx.size()), tr.loss_bin_width * 92.0, bs);
         }
         if (!tr.gpd_curve_x.empty()) {
-            std::vector<double> gx(tr.gpd_curve_x.size()), gy(tr.gpd_curve_density.size());
+            gx.resize(tr.gpd_curve_x.size());
+            gy.resize(tr.gpd_curve_density.size());
             for (size_t i = 0; i < gx.size(); ++i) {
                 gx[i] = tr.gpd_curve_x[i] * 100.0;
                 gy[i] = tr.gpd_curve_density[i] / 100.0;
@@ -195,6 +211,11 @@ void drawTailRiskTab(const AppState& state) {
         v99s.LineColor = ThemePalette::CoralRose;
         v99s.LineWeight = lw;
         ImPlot::PlotInfLines("EVT 99% VaR", &var99, 1, v99s);
+
+        std::vector<HoverSeries> ths;
+        if (!hx.empty()) ths.push_back({"Empirical Density", hy.data(), hy.size(), ThemePalette::Cobalt, "", "", 4, hx.data()});
+        if (!gx.empty()) ths.push_back({"EVT GPD Tail", gy.data(), gy.size(), ThemePalette::CoralRose, "", "", 4, gx.data()});
+        drawPlotHoverDots(nullptr, 0, ths, false, "Loss", "%", 2);
 
         ImPlot::EndPlot();
     }
@@ -278,6 +299,9 @@ void drawCrisisStressTab(const AppState& state) {
         bs.FillAlpha = 0.72f;
         bs.LineColor = ThemePalette::CoralRose;
         ImPlot::PlotBars("Portfolio P&L (%)", xs.data(), pnls.data(), static_cast<int>(xs.size()), 0.48, bs);
+        drawPlotHoverDots(xs.data(), xs.size(),
+                          {{"Portfolio P&L", pnls.data(), pnls.size(), ThemePalette::CoralRose, "", "%", 2, nullptr}},
+                          false, nullptr, "", 0, &labels);
         ImPlot::EndPlot();
     }
 
@@ -363,6 +387,34 @@ void drawFactorCapmTab(const AppState& state) {
             as.LineColor = ThemePalette::MintTeal;
             as.LineWeight = lw * 0.9f;
             ImPlot::PlotLine("Rolling Ann. Alpha (%)", rx.data(), alpha_pct.data(), static_cast<int>(rx.size()), as);
+
+            if (ImPlot::IsPlotHovered() && !rx.empty()) {
+                const ImPlotPoint mp = ImPlot::GetPlotMousePos(ImAxis_X1, ImAxis_Y1);
+                auto it = std::lower_bound(rx.begin(), rx.end(), mp.x);
+                size_t idx = (it == rx.end()) ? (rx.size() - 1) : static_cast<size_t>(std::distance(rx.begin(), it));
+                if (idx > 0 && std::abs(rx[idx - 1] - mp.x) < std::abs(rx[idx] - mp.x)) --idx;
+
+                ImPlot::SetAxes(ImAxis_X1, ImAxis_Y1);
+                drawPlotDotAt(rx[idx], capm.rolling_beta[idx], ThemePalette::Cobalt);
+                ImPlot::SetAxes(ImAxis_X1, ImAxis_Y2);
+                drawPlotDotAt(rx[idx], alpha_pct[idx], ThemePalette::MintTeal);
+
+                if (ImGui::BeginTooltip()) {
+                    if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+                    const std::string hdr = rk.has_date_x ? data::formatUtcDate(rx[idx])
+                                                          : ("Period " + std::to_string(static_cast<long long>(rx[idx])));
+                    ImGui::TextUnformatted(hdr.c_str());
+                    ImGui::Separator();
+                    ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::Cobalt);
+                    ImGui::Text("Rolling Beta: %.3f", capm.rolling_beta[idx]);
+                    ImGui::PopStyleColor();
+                    ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::MintTeal);
+                    ImGui::Text("Rolling Alpha: %+.2f%%", alpha_pct[idx]);
+                    ImGui::PopStyleColor();
+                    if (appFonts().mono_regular) ImGui::PopFont();
+                    ImGui::EndTooltip();
+                }
+            }
         }
         ImPlot::EndPlot();
     }
@@ -386,6 +438,9 @@ void drawFactorCapmTab(const AppState& state) {
             bs.FillAlpha = 0.72f;
             bs.LineColor = ThemePalette::Violet;
             ImPlot::PlotBars("Ann. Return Contrib (%)", xs.data(), vals.data(), static_cast<int>(xs.size()), 0.55, bs);
+            drawPlotHoverDots(xs.data(), xs.size(),
+                              {{"Ann. Contrib", vals.data(), vals.size(), ThemePalette::Violet, "", "%", 2, nullptr}},
+                              false, nullptr, "", 0, &labels);
         }
         ImPlot::EndPlot();
     }

@@ -79,6 +79,14 @@ void drawStatementsForensicsTab(const AppState& state) {
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Violet, ImPlotProp_LineWeight, lw * 0.9f));
         ImPlot::PlotLine("ROIC %", xs.data(), roic.data(), static_cast<int>(n),
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::CoralRose, ImPlotProp_LineWeight, lw * 0.9f));
+
+        drawPlotHoverDots(xs.data(), n, {
+            {"Gross Margin", gm.data(), n, ThemePalette::Cobalt, "", "%", 2, nullptr},
+            {"EBITDA Margin", ebitda_m.data(), n, ThemePalette::MintTeal, "", "%", 2, nullptr},
+            {"Net Margin", net_m.data(), n, ThemePalette::Amber, "", "%", 2, nullptr},
+            {"ROE (Ann)", roe.data(), n, ThemePalette::Violet, "", "%", 2, nullptr},
+            {"ROIC", roic.data(), n, ThemePalette::CoralRose, "", "%", 2, nullptr}
+        }, false, nullptr, "", 0, &labels);
         ImPlot::EndPlot();
     }
 
@@ -86,7 +94,8 @@ void drawStatementsForensicsTab(const AppState& state) {
 
     // Subplot 2: Forensic Health Panel (Altman Z, Piotroski F 9-point, Beneish M, DuPont)
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ThemePalette::CanvasBg);
-    if (ImGui::BeginChild("##ForensicCard", ImVec2(right_w, top_h), ImGuiChildFlags_Borders)) {
+    if (ImGui::BeginChild("##ForensicCard", ImVec2(right_w, top_h), ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_HorizontalScrollbar)) {
         const auto& latest_r = corp.ratios.back();
         drawSectionHeader("DUPONT ROE DECOMPOSITION", "ROE = Margin x Turn x Lev");
         if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
@@ -217,6 +226,11 @@ void drawDcfSensitivityTab(const AppState& state) {
                          ImPlotSpec(ImPlotProp_FillColor, ThemePalette::Cobalt, ImPlotProp_FillAlpha, 0.78f, ImPlotProp_LineColor, ThemePalette::Cobalt));
         ImPlot::PlotBars("PV(UFCF)", x2.data(), pv_fcf.data(), static_cast<int>(N), 0.34,
                          ImPlotSpec(ImPlotProp_FillColor, ThemePalette::MintTeal, ImPlotProp_FillAlpha, 0.78f, ImPlotProp_LineColor, ThemePalette::MintTeal));
+
+        drawPlotHoverDots(ticks.data(), N, {
+            {"Unlevered FCF", ufcf.data(), N, ThemePalette::Cobalt, "$", "M", 2, x1.data()},
+            {"PV(UFCF)", pv_fcf.data(), N, ThemePalette::MintTeal, "$", "M", 2, x2.data()}
+        }, false, nullptr, "", 0, &yr_lbl);
         ImPlot::EndPlot();
     }
 
@@ -251,6 +265,26 @@ void drawDcfSensitivityTab(const AppState& state) {
             ImPlot::SetupAxisTicks(ImAxis_Y1, tpos.data(), G, w_ptrs.data());
             ImPlot::PlotHeatmap("##DcfHeat", sens.implied_prices.data(), G, G, *mn_it, *mx_it, "$%.1f",
                                 ImPlotPoint(0, 0), ImPlotPoint(G, G));
+            if (ImPlot::IsPlotHovered()) {
+                const ImPlotPoint mp = ImPlot::GetPlotMousePos();
+                const int col_i = static_cast<int>(std::floor(mp.x));
+                const int row_i = static_cast<int>(std::floor(mp.y));
+                if (col_i >= 0 && col_i < G && row_i >= 0 && row_i < G) {
+                    const double px_v = sens.implied_prices[static_cast<size_t>(row_i * G + col_i)];
+                    drawPlotDotAt(static_cast<double>(col_i) + 0.5, static_cast<double>(row_i) + 0.5, ThemePalette::Amber);
+                    if (ImGui::BeginTooltip()) {
+                        if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+                        ImGui::Text("WACC %s  |  g %s", w_ptrs[static_cast<size_t>(row_i)], g_ptrs[static_cast<size_t>(col_i)]);
+                        ImGui::Separator();
+                        ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::Amber);
+                        if (std::isfinite(px_v)) ImGui::Text("Implied Share Price: $%.2f", px_v);
+                        else ImGui::TextUnformatted("Implied Share Price: N/A (WACC <= g)");
+                        ImGui::PopStyleColor();
+                        if (appFonts().mono_regular) ImGui::PopFont();
+                        ImGui::EndTooltip();
+                    }
+                }
+            }
             ImPlot::EndPlot();
         }
         ImPlot::PopColormap();
@@ -346,6 +380,12 @@ void drawMonteCarloDcfTab(AppState& state) {
                              ImPlotSpec(ImPlotProp_LineColor, ThemePalette::MintTeal, ImPlotProp_LineWeight, lw));
         ImPlot::PlotInfLines("Current Market Price", &mkt, 1,
                              ImPlotSpec(ImPlotProp_LineColor, ThemePalette::CoralRose, ImPlotProp_LineWeight, lw));
+        if (!mc.hist_centers.empty()) {
+            drawPlotHoverDots(mc.hist_centers.data(), mc.hist_centers.size(),
+                              {{"Density", mc.hist_densities.data(), mc.hist_densities.size(),
+                                ThemePalette::Cobalt, "", "", 4, nullptr}},
+                              false, "Fair Value $", "", 2);
+        }
         ImPlot::EndPlot();
     }
 }
@@ -429,6 +469,27 @@ void drawFpaWaterfallAndSaasTab(const AppState& state) {
                 dl->AddText(ImVec2(0.5f * (p_tl.x + p_br.x - tsz.x), p_tl.y - tsz.y - dp(3.0f)), txt_col, vbuf);
             }
             ImPlot::PopPlotClipRect();
+
+            if (ImPlot::IsPlotHovered()) {
+                const ImPlotPoint mp = ImPlot::GetPlotMousePos();
+                const int idx = std::clamp(static_cast<int>(std::round(mp.x)), 0, static_cast<int>(B) - 1);
+                const auto& bar = wf.bars[static_cast<size_t>(idx)];
+                const ImVec4 c4 = bar.is_total
+                                      ? ThemePalette::Cobalt
+                                      : (bar.is_favorable ? ThemePalette::MintTeal : ThemePalette::CoralRose);
+                drawPlotDotAt(static_cast<double>(idx), bar.end_val, c4);
+                if (ImGui::BeginTooltip()) {
+                    if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+                    ImGui::TextUnformatted(bar.label.c_str());
+                    ImGui::Separator();
+                    ImGui::PushStyleColor(ImGuiCol_Text, c4);
+                    if (bar.is_total) ImGui::Text("Total: $%.2fM", bar.delta);
+                    else ImGui::Text("Variance: $%+.2fM (End: $%.2fM)", bar.delta, bar.end_val);
+                    ImGui::PopStyleColor();
+                    if (appFonts().mono_regular) ImGui::PopFont();
+                    ImGui::EndTooltip();
+                }
+            }
             ImPlot::EndPlot();
         }
     }
@@ -451,6 +512,11 @@ void drawFpaWaterfallAndSaasTab(const AppState& state) {
         ImPlot::PlotScatter("Break-Even Point", &bx, &by, 1,
                             ImPlotSpec(ImPlotProp_Marker, ImPlotMarker_Diamond, ImPlotProp_MarkerSize, dp(6.0f),
                                        ImPlotProp_MarkerFillColor, ThemePalette::Amber, ImPlotProp_LineColor, ThemePalette::Amber));
+        drawPlotHoverDots(be.curve_units.data(), be.curve_units.size(), {
+            {"Total Revenue", be.curve_revenue.data(), be.curve_revenue.size(), ThemePalette::MintTeal, "$", "", -1, nullptr},
+            {"Total Cost", be.curve_total_cost.data(), be.curve_total_cost.size(), ThemePalette::CoralRose, "$", "", -1, nullptr},
+            {"Fixed Costs", be.curve_fixed_cost.data(), be.curve_fixed_cost.size(), ThemePalette::TextSecondary, "$", "", -1, nullptr}
+        }, false, "Units", "", 0);
         ImPlot::EndPlot();
     }
 

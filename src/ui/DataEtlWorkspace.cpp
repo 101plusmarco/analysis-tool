@@ -193,10 +193,24 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                             fill_spec.FillAlpha = 0.10f;
                             const double ymin = *std::min_element(ys.begin(), ys.end());
                             ImPlot::PlotShaded(y_col.name.c_str(), xs.data(), ys.data(), static_cast<int>(xs.size()), ymin, fill_spec);
+
+                            drawPlotHoverDots(xs.data(), xs.size(),
+                                              {{y_col.name.c_str(), ys.data(), ys.size(), ThemePalette::Cobalt,
+                                                is_cur ? "$" : "", is_pct ? "%" : "", -1, nullptr}},
+                                              has_date, has_date ? nullptr : "Obs");
                         } else {
                             // Normalize target and up to 5 feature columns to Base = 100
+                            struct NormSeries {
+                                std::string name;
+                                ImVec4 color;
+                                std::vector<double> nx;
+                                std::vector<double> ny;
+                            };
+                            std::vector<NormSeries> norm_list;
                             auto plotNormalized = [&](const data::Column& col, const ImVec4& color) {
-                                std::vector<double> nx, ny;
+                                NormSeries ns;
+                                ns.name = col.name;
+                                ns.color = color;
                                 double base = 0.0;
                                 bool found_base = false;
                                 for (size_t r = 0; r < table.rowCount(); ++r) {
@@ -209,14 +223,15 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                                         base = yv;
                                         found_base = true;
                                     }
-                                    nx.push_back(xv);
-                                    ny.push_back(100.0 * (yv / base));
+                                    ns.nx.push_back(xv);
+                                    ns.ny.push_back(100.0 * (yv / base));
                                 }
-                                if (!nx.empty()) {
+                                if (!ns.nx.empty()) {
                                     ImPlotSpec spec;
                                     spec.LineColor = color;
                                     spec.LineWeight = lw;
-                                    ImPlot::PlotLine(col.name.c_str(), nx.data(), ny.data(), static_cast<int>(nx.size()), spec);
+                                    ImPlot::PlotLine(col.name.c_str(), ns.nx.data(), ns.ny.data(), static_cast<int>(ns.nx.size()), spec);
+                                    norm_list.push_back(std::move(ns));
                                 }
                             };
 
@@ -231,6 +246,13 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                                 if (fi == active_col_idx || plotted >= 5) continue;
                                 plotNormalized(table.columns[static_cast<size_t>(fi)], kOverlayCols[plotted++]);
                             }
+
+                            std::vector<HoverSeries> hs;
+                            hs.reserve(norm_list.size());
+                            for (const auto& ns : norm_list) {
+                                hs.push_back({ns.name.c_str(), ns.ny.data(), ns.ny.size(), ns.color, "", "", 2, ns.nx.data()});
+                            }
+                            drawPlotHoverDots(nullptr, 0, hs, has_date, has_date ? nullptr : "Obs");
                         }
                     }
                     ImPlot::EndPlot();
@@ -279,6 +301,19 @@ void drawDataEtlCenterWorkspace(AppState& state, float x, float y, float width, 
                                              static_cast<int>(dist.curve_x.size()),
                                              t_spec);
                         }
+
+                        std::vector<HoverSeries> dhs;
+                        dhs.push_back({"Empirical", dist.bin_densities.data(), dist.bin_densities.size(),
+                                       ThemePalette::Cobalt, "", "", 4, dist.bin_centers.data()});
+                        if (state.show_normal_overlay && !dist.curve_x.empty()) {
+                            dhs.push_back({"Normal PDF", dist.normal_pdf.data(), dist.normal_pdf.size(),
+                                           ThemePalette::MintTeal, "", "", 4, dist.curve_x.data()});
+                        }
+                        if (state.show_student_t_overlay && !dist.curve_x.empty() && dist.student_t.converged) {
+                            dhs.push_back({"Student-t PDF", dist.student_t_pdf.data(), dist.student_t_pdf.size(),
+                                           ThemePalette::Amber, "", "", 4, dist.curve_x.data()});
+                        }
+                        drawPlotHoverDots(nullptr, 0, dhs, false, "Value", "", 3);
                     }
                     ImPlot::EndPlot();
                 }

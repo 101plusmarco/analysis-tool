@@ -67,8 +67,10 @@ void drawFrontierWeightsTab(const AppState& state) {
         ImPlot::SetupAxes("Annualized Volatility (%)", "Expected Annual Return (%)",
                           ImPlotAxisFlags_None, ImPlotAxisFlags_None);
 
+        std::vector<double> fx, fy;
         if (!suite.frontier.empty()) {
-            std::vector<double> fx(suite.frontier.size()), fy(suite.frontier.size());
+            fx.resize(suite.frontier.size());
+            fy.resize(suite.frontier.size());
             for (size_t i = 0; i < suite.frontier.size(); ++i) {
                 fx[i] = suite.frontier[i].volatility * 100.0;
                 fy[i] = suite.frontier[i].expected_return * 100.0;
@@ -111,6 +113,12 @@ void drawFrontierWeightsTab(const AppState& state) {
         plotMarker(suite.hrp, ImVec4(0.22f, 0.74f, 0.97f, 1.0f), ImPlotMarker_Down);
         plotMarker(suite.min_cvar, ThemePalette::CoralRose, ImPlotMarker_Cross);
 
+        if (!fx.empty()) {
+            drawPlotHoverDots(fx.data(), fx.size(),
+                              {{"Frontier Exp. Return", fy.data(), fy.size(), ThemePalette::MintTeal, "", "%", 2, nullptr}},
+                              false, "Ann. Vol", "%", 2);
+        }
+
         ImPlot::EndPlot();
     }
 
@@ -147,6 +155,11 @@ void drawFrontierWeightsTab(const AppState& state) {
             rcs.FillAlpha = 0.75f;
             rcs.LineColor = ThemePalette::Amber;
             ImPlot::PlotBars("Risk Contrib (%)", x2.data(), rc_pct.data(), static_cast<int>(N), 0.34, rcs);
+
+            drawPlotHoverDots(ticks.data(), N, {
+                {"Weight", w_pct.data(), N, ThemePalette::Cobalt, "", "%", 2, x1.data()},
+                {"Risk Contrib", rc_pct.data(), N, ThemePalette::Amber, "", "%", 2, x2.data()}
+            }, false, nullptr, "", 0, &labels);
         }
         ImPlot::EndPlot();
     }
@@ -240,6 +253,25 @@ void drawCovPcaHeatmapTab(const AppState& state) {
         ImPlot::SetupAxisTicks(ImAxis_X1, tick_pos.data(), N, tick_lbl.data());
         ImPlot::SetupAxisTicks(ImAxis_Y1, tick_pos.data(), N, tick_lbl.data());
         ImPlot::PlotHeatmap("##CorrHeat", heat.data(), N, N, -1.0, 1.0, "%.2f", ImPlotPoint(0, 0), ImPlotPoint(N, N));
+        if (ImPlot::IsPlotHovered()) {
+            const ImPlotPoint mp = ImPlot::GetPlotMousePos();
+            const int col_i = static_cast<int>(std::floor(mp.x));
+            const int row_i = static_cast<int>(std::floor(mp.y));
+            if (col_i >= 0 && col_i < N && row_i >= 0 && row_i < N) {
+                const double corr_v = heat[static_cast<size_t>(row_i * N + col_i)];
+                drawPlotDotAt(static_cast<double>(col_i) + 0.5, static_cast<double>(row_i) + 0.5, ThemePalette::Amber);
+                if (ImGui::BeginTooltip()) {
+                    if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+                    ImGui::Text("%s vs %s", tick_lbl[static_cast<size_t>(row_i)], tick_lbl[static_cast<size_t>(col_i)]);
+                    ImGui::Separator();
+                    ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::Amber);
+                    ImGui::Text("Correlation: %+.3f", corr_v);
+                    ImGui::PopStyleColor();
+                    if (appFonts().mono_regular) ImGui::PopFont();
+                    ImGui::EndTooltip();
+                }
+            }
+        }
         ImPlot::EndPlot();
     }
     ImPlot::PopColormap();
@@ -283,6 +315,37 @@ void drawCovPcaHeatmapTab(const AppState& state) {
         cums.LineWeight = lw;
         cums.Marker = ImPlotMarker_Diamond;
         ImPlot::PlotLine("Cumulative Var (%)", pc_x.data(), suite.pca.cumulative_var_pct.data(), N, cums);
+
+        if (ImPlot::IsPlotHovered() && N > 0) {
+            const ImPlotPoint mp = ImPlot::GetPlotMousePos(ImAxis_X1, ImAxis_Y1);
+            const int idx = std::clamp(static_cast<int>(std::round(mp.x)) - 1, 0, N - 1);
+            const size_t ui = static_cast<size_t>(idx);
+            ImPlot::SetAxes(ImAxis_X1, ImAxis_Y1);
+            drawPlotDotAt(pc_x[ui], suite.cov.raw_eigs[ui], ThemePalette::Cobalt);
+            if (suite.cov.method == quant::CovarianceMethod::RmtMarchenkoPastur && ui < suite.cov.clean_eigs.size()) {
+                drawPlotDotAt(pc_x[ui], suite.cov.clean_eigs[ui], ThemePalette::MintTeal);
+            }
+            ImPlot::SetAxes(ImAxis_X1, ImAxis_Y2);
+            drawPlotDotAt(pc_x[ui], suite.pca.cumulative_var_pct[ui], ThemePalette::Amber);
+            if (ImGui::BeginTooltip()) {
+                if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+                ImGui::Text("PC%d", idx + 1);
+                ImGui::Separator();
+                ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::Cobalt);
+                ImGui::Text("Raw Eigenvalue: %.4f", suite.cov.raw_eigs[ui]);
+                ImGui::PopStyleColor();
+                if (suite.cov.method == quant::CovarianceMethod::RmtMarchenkoPastur && ui < suite.cov.clean_eigs.size()) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::MintTeal);
+                    ImGui::Text("RMT Denoised:   %.4f", suite.cov.clean_eigs[ui]);
+                    ImGui::PopStyleColor();
+                }
+                ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::Amber);
+                ImGui::Text("Cum. Variance:  %.2f%%", suite.pca.cumulative_var_pct[ui]);
+                ImGui::PopStyleColor();
+                if (appFonts().mono_regular) ImGui::PopFont();
+                ImGui::EndTooltip();
+            }
+        }
         ImPlot::EndPlot();
     }
 
@@ -420,6 +483,9 @@ void drawPairsScannerTab(AppState& state) {
             zs.LineColor = ThemePalette::Cobalt;
             zs.LineWeight = lw;
             ImPlot::PlotLine("Spread Z-Score", ps.price_x.data(), sel_pair.zscore_series.data(), static_cast<int>(n), zs);
+            drawPlotHoverDots(ps.price_x.data(), n,
+                              {{"Spread Z-Score", sel_pair.zscore_series.data(), n, ThemePalette::Cobalt, "", "s", 3, nullptr}},
+                              ps.has_date_x, ps.has_date_x ? nullptr : "Period", "", 0);
         }
         ImPlot::EndPlot();
     }
@@ -454,6 +520,9 @@ void drawLeadLagGrangerTab(const AppState& state) {
         bs.FillAlpha = 0.78f;
         bs.LineColor = ThemePalette::Violet;
         ImPlot::PlotBars("Cross-Correlation", lx.data(), xc.values.data(), static_cast<int>(lx.size()), 0.55, bs);
+        drawPlotHoverDots(lx.data(), lx.size(),
+                          {{"Cross-Corr", xc.values.data(), xc.values.size(), ThemePalette::Violet, "", "", 4, nullptr}},
+                          false, "Lag", "", 0);
         ImPlot::EndPlot();
     }
 

@@ -550,6 +550,9 @@ void drawLeaderboardTab(AppState& state) {
         bs.FillAlpha = 0.72f;
         bs.LineColor = ThemePalette::Cobalt;
         ImPlot::PlotBars("RMSE", xs.data(), rmses.data(), static_cast<int>(xs.size()), 0.58, bs);
+        drawPlotHoverDots(xs.data(), xs.size(),
+                          {{"OOS RMSE", rmses.data(), rmses.size(), ThemePalette::Cobalt, "", "", -1, nullptr}},
+                          false, nullptr, "", 0, &labels);
         ImPlot::EndPlot();
     }
 }
@@ -589,6 +592,9 @@ void drawEconometricsTab(const AppState& state) {
                 bar_spec.FillAlpha = 0.78f;
                 bar_spec.LineColor = col;
                 ImPlot::PlotBars(title, lags.data(), corr.data(), static_cast<int>(L), 0.45, bar_spec);
+                drawPlotHoverDots(lags.data(), L,
+                                  {{"Correlation", corr.data(), L, col, "", "", 4, nullptr}},
+                                  false, "Lag", "", 0);
             }
             ImPlot::EndPlot();
         }
@@ -697,25 +703,39 @@ void drawVolatilityTab(const AppState& state) {
         const size_t n = active_v.cond_ann_vol.size();
         const size_t H = active_v.forecast_ann_vol.size();
 
+        struct PlottedVol {
+            std::string name;
+            ImVec4 col;
+            std::vector<double> hx;
+            std::vector<double> hy;
+        };
+        std::vector<PlottedVol> vlist;
         auto plotVolModel = [&](const quant::VolatilityModelResult& vm, const ImVec4& col, float weight) {
             if (!vm.converged || vm.cond_ann_vol.empty()) return;
-            std::vector<double> hx(vm.cond_ann_vol.size()), hy(vm.cond_ann_vol.size());
-            for (size_t i = 0; i < hx.size(); ++i) {
-                hx[i] = static_cast<double>(i);
-                hy[i] = vm.cond_ann_vol[i] * 100.0;
+            PlottedVol pv;
+            pv.name = vm.model_name;
+            pv.col = col;
+            pv.hx.resize(vm.cond_ann_vol.size());
+            pv.hy.resize(vm.cond_ann_vol.size());
+            for (size_t i = 0; i < pv.hx.size(); ++i) {
+                pv.hx[i] = static_cast<double>(i);
+                pv.hy[i] = vm.cond_ann_vol[i] * 100.0;
             }
             ImPlotSpec s;
             s.LineColor = col;
             s.LineWeight = weight;
-            ImPlot::PlotLine(vm.model_name.c_str(), hx.data(), hy.data(), static_cast<int>(hx.size()), s);
+            ImPlot::PlotLine(vm.model_name.c_str(), pv.hx.data(), pv.hy.data(), static_cast<int>(pv.hx.size()), s);
+            vlist.push_back(std::move(pv));
         };
 
         plotVolModel(fl.vol_ewma, ThemePalette::Violet, fl.active_vol_model == 0 ? lw * 1.2f : lw * 0.7f);
         plotVolModel(fl.vol_garch, ThemePalette::Cobalt, fl.active_vol_model == 1 ? lw * 1.2f : lw * 0.7f);
         plotVolModel(fl.vol_gjr, ThemePalette::CoralRose, fl.active_vol_model == 2 ? lw * 1.2f : lw * 0.7f);
 
+        std::vector<double> fx, fy;
         if (H > 0 && n > 0) {
-            std::vector<double> fx(H + 1), fy(H + 1);
+            fx.resize(H + 1);
+            fy.resize(H + 1);
             fx[0] = static_cast<double>(n - 1);
             fy[0] = active_v.cond_ann_vol.back() * 100.0;
             for (size_t h = 0; h < H; ++h) {
@@ -726,6 +746,19 @@ void drawVolatilityTab(const AppState& state) {
             fs.LineColor = ThemePalette::Amber;
             fs.LineWeight = lw * 1.25f;
             ImPlot::PlotLine((active_v.model_name + " Forecast").c_str(), fx.data(), fy.data(), static_cast<int>(H + 1), fs);
+        }
+
+        if (ImPlot::IsPlotHovered()) {
+            const ImPlotPoint mp = ImPlot::GetPlotMousePos();
+            std::vector<HoverSeries> hs;
+            if (!fx.empty() && mp.x >= fx.front()) {
+                hs.push_back({"Forward Vol", fy.data(), fy.size(), ThemePalette::Amber, "", "%", 2, fx.data()});
+            } else {
+                for (const auto& pv : vlist) {
+                    hs.push_back({pv.name.c_str(), pv.hy.data(), pv.hy.size(), pv.col, "", "%", 2, pv.hx.data()});
+                }
+            }
+            drawPlotHoverDots(nullptr, 0, hs, false, "Period", "", 0);
         }
         ImPlot::EndPlot();
     }
@@ -768,6 +801,13 @@ void drawVolatilityTab(const AppState& state) {
             fcs.LineWeight = lw * 1.25f;
             fcs.Marker = ImPlotMarker_Circle;
             ImPlot::PlotLine("Model Forward Vol", hx.data(), fc.data(), static_cast<int>(k), fcs);
+
+            drawPlotHoverDots(hx.data(), k, {
+                {"Model Forward Vol", fc.data(), k, ThemePalette::Amber, "", "%", 2, nullptr},
+                {"Realized Median", p50.data(), k, ThemePalette::MintTeal, "", "%", 2, nullptr},
+                {"Realized P90", p90.data(), k, ThemePalette::Cobalt, "", "%", 2, nullptr},
+                {"Realized P10", p10.data(), k, ThemePalette::Cobalt, "", "%", 2, nullptr}
+            }, false, "Horizon", "p", 0);
         }
         ImPlot::EndPlot();
     }
@@ -921,6 +961,13 @@ void drawMonteCarloTab(AppState& state) {
         tail_spec.LineWeight = lw * 0.9f;
         ImPlot::PlotLine("5th Percentile Tail", hx.data(), mc.p05.data(), static_cast<int>(k), tail_spec);
 
+        drawPlotHoverDots(hx.data(), k, {
+            {"Median (P50)", mc.p50.data(), k, ThemePalette::Amber, "", "", -1, nullptr},
+            {"Expected Mean", mc.mean_path.data(), k, ThemePalette::MintTeal, "", "", -1, nullptr},
+            {"95th Pct (P95)", mc.p95.data(), k, ThemePalette::Cobalt, "", "", -1, nullptr},
+            {"5th Pct Tail", mc.p05.data(), k, ThemePalette::CoralRose, "", "", -1, nullptr}
+        }, false, "Step", "", 0);
+
         ImPlot::EndPlot();
     }
 
@@ -942,6 +989,10 @@ void drawMonteCarloTab(AppState& state) {
                              mc.terminal_bin_pct.data(),
                              static_cast<int>(mc.terminal_bin_centers.size()),
                              mc.terminal_bin_width * 0.9, bs);
+            drawPlotHoverDots(mc.terminal_bin_centers.data(), mc.terminal_bin_centers.size(),
+                              {{"Paths in Bin", mc.terminal_bin_pct.data(), mc.terminal_bin_pct.size(),
+                                ThemePalette::MintTeal, "", "%", 2, nullptr}},
+                              false, "Level", "", 2);
         }
         ImPlot::EndPlot();
     }

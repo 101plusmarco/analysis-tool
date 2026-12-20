@@ -1,5 +1,7 @@
 #include "ui/Theme.h"
 
+#include "data/Dataset.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -124,6 +126,147 @@ bool beginInteractivePlot(const char* title_id, const ImVec2& size, ImPlotFlags 
         seen = g_plot_fit_epoch;
     }
     return ImPlot::BeginPlot(title_id, size, flags);
+}
+
+void drawPlotDotAt(double x, double y, const ImVec4& color) {
+    if (!std::isfinite(x) || !std::isfinite(y)) return;
+    ImDrawList* dl = ImPlot::GetPlotDrawList();
+    const ImVec2 pt_px = ImPlot::PlotToPixels(ImPlotPoint(x, y));
+    const ImU32 core = ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, 1.0f));
+    const ImU32 halo = ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, 0.55f));
+    ImPlot::PushPlotClipRect();
+    dl->AddCircleFilled(pt_px, dp(4.2f), core);
+    dl->AddCircle(pt_px, dp(6.5f), halo, 0, 1.5f);
+    ImPlot::PopPlotClipRect();
+}
+
+void drawPlotHoverDots(const double* shared_xs,
+                       size_t shared_count,
+                       const std::vector<HoverSeries>& series,
+                       bool x_is_date,
+                       const char* x_label_prefix,
+                       const char* x_suffix,
+                       int x_precision,
+                       const std::vector<const char*>* x_category_labels) {
+    if (!ImPlot::IsPlotHovered() || series.empty()) return;
+
+    const ImPlotPoint mp = ImPlot::GetPlotMousePos();
+    if (!std::isfinite(mp.x)) return;
+
+    struct SnapHit {
+        const HoverSeries* s = nullptr;
+        double x = 0.0;
+        double y = 0.0;
+        size_t idx = 0;
+    };
+    std::vector<SnapHit> hits;
+    hits.reserve(series.size());
+
+    auto findNearest = [&](const double* xs, const double* ys, size_t n, size_t& out_idx) -> bool {
+        if (!ys || n == 0) return false;
+        if (!xs) {
+            const double clamped = std::clamp(std::round(mp.x), 0.0, static_cast<double>(n - 1));
+            const size_t i = static_cast<size_t>(clamped);
+            if (std::isfinite(ys[i])) {
+                out_idx = i;
+                return true;
+            }
+            return false;
+        }
+        // Binary search when large & monotonic ascending; linear scan otherwise
+        if (n > 64 && std::isfinite(xs[0]) && std::isfinite(xs[n - 1]) && xs[0] <= xs[n - 1]) {
+            const double* it = std::lower_bound(xs, xs + n, mp.x);
+            size_t idx = (it == xs + n) ? (n - 1) : static_cast<size_t>(it - xs);
+            if (idx > 0 && std::abs(xs[idx - 1] - mp.x) < std::abs(xs[idx] - mp.x)) --idx;
+            if (std::isfinite(xs[idx]) && std::isfinite(ys[idx])) {
+                out_idx = idx;
+                return true;
+            }
+            // Fallback local search around idx for nearest finite point
+            for (size_t off = 1; off <= 8; ++off) {
+                if (idx >= off && std::isfinite(xs[idx - off]) && std::isfinite(ys[idx - off])) {
+                    out_idx = idx - off;
+                    return true;
+                }
+                if (idx + off < n && std::isfinite(xs[idx + off]) && std::isfinite(ys[idx + off])) {
+                    out_idx = idx + off;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        double best_d = std::numeric_limits<double>::infinity();
+        bool found = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(xs[i]) || !std::isfinite(ys[i])) continue;
+            const double d = std::abs(xs[i] - mp.x);
+            if (d < best_d) {
+                best_d = d;
+                out_idx = i;
+                found = true;
+            }
+        }
+        return found;
+    };
+
+    for (const auto& s : series) {
+        const double* xs = s.xs ? s.xs : shared_xs;
+        const size_t n = (s.count > 0) ? s.count : shared_count;
+        size_t idx = 0;
+        if (findNearest(xs, s.ys, n, idx)) {
+            const double hx = xs ? xs[idx] : static_cast<double>(idx);
+            const double hy = s.ys[idx];
+            drawPlotDotAt(hx, hy, s.color);
+            hits.push_back(SnapHit{&s, hx, hy, idx});
+        }
+    }
+
+    if (hits.empty()) return;
+
+    if (ImGui::BeginTooltip()) {
+        if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+        const double hx = hits.front().x;
+        const size_t hidx = hits.front().idx;
+
+        std::string hdr;
+        if (x_category_labels && hidx < x_category_labels->size() && (*x_category_labels)[hidx] != nullptr) {
+            hdr = (*x_category_labels)[hidx];
+        } else if (x_is_date) {
+            hdr = data::formatUtcDate(hx);
+        } else {
+            char xbuf[64];
+            if (x_precision <= 0) std::snprintf(xbuf, sizeof(xbuf), "%.0f", hx);
+            else std::snprintf(xbuf, sizeof(xbuf), "%.*f", x_precision, hx);
+            if (x_label_prefix && x_label_prefix[0] != '\0') {
+                hdr = std::string(x_label_prefix) + " " + xbuf + (x_suffix ? x_suffix : "");
+            } else {
+                hdr = std::string(xbuf) + (x_suffix ? x_suffix : "");
+            }
+        }
+
+        ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::TextPrimary);
+        ImGui::TextUnformatted(hdr.c_str());
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+
+        for (const auto& hit : hits) {
+            const auto& s = *hit.s;
+            std::string val_str;
+            if (s.precision >= 0) {
+                char vbuf[64];
+                std::snprintf(vbuf, sizeof(vbuf), "%.*f", s.precision, hit.y);
+                val_str = vbuf;
+            } else {
+                val_str = formatFinancialNumber(hit.y);
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, s.color);
+            ImGui::Text("%s: %s%s%s", s.label, s.prefix ? s.prefix : "", val_str.c_str(), s.suffix ? s.suffix : "");
+            ImGui::PopStyleColor();
+        }
+        if (appFonts().mono_regular) ImGui::PopFont();
+        ImGui::EndTooltip();
+    }
 }
 
 void loadObsidianFonts() {

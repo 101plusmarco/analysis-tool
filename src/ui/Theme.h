@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace fiskal::ui {
 
@@ -54,6 +55,27 @@ bool beginInteractivePlot(const char* title_id,
 // Shared ImPlot axis & financial table formatters
 int formatAxisCompact(double value, char* buff, int size, void* user_data);
 std::string formatFinancialNumber(double value, double magnitude_ref = -1.0);
+
+struct HoverSeries {
+    const char* label = "";
+    const double* ys = nullptr;
+    size_t count = 0;
+    ImVec4 color = ThemePalette::Cobalt;
+    const char* prefix = "";
+    const char* suffix = "";
+    int precision = -1; // < 0 uses adaptive formatFinancialNumber; >= 0 uses fixed decimals
+    const double* xs = nullptr; // optional per-series X array (defaults to shared_xs)
+};
+
+void drawPlotDotAt(double x, double y, const ImVec4& color);
+void drawPlotHoverDots(const double* shared_xs,
+                       size_t shared_count,
+                       const std::vector<HoverSeries>& series,
+                       bool x_is_date = false,
+                       const char* x_label_prefix = nullptr,
+                       const char* x_suffix = "",
+                       int x_precision = 2,
+                       const std::vector<const char*>* x_category_labels = nullptr);
 
 void drawSectionHeader(const char* title, const char* right_hint = nullptr);
 void drawPillBadge(const char* text, const ImVec4& accent_color);

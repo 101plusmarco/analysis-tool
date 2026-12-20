@@ -40,6 +40,10 @@ void drawBacktestTab(const AppState& state) {
         ImPlot::PlotLine("Buy & Hold Benchmark", sg.x_axis.data(), bt.buy_hold_equity.data(),
                          static_cast<int>(sg.x_axis.size()),
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Cobalt, ImPlotProp_LineWeight, lw * 0.85f));
+        drawPlotHoverDots(sg.x_axis.data(), sg.x_axis.size(), {
+            {bt.strategy_name.c_str(), bt.strategy_equity.data(), bt.strategy_equity.size(), ThemePalette::MintTeal, "$", "", -1, nullptr},
+            {"Buy & Hold", bt.buy_hold_equity.data(), bt.buy_hold_equity.size(), ThemePalette::Cobalt, "$", "", -1, nullptr}
+        }, sg.has_date_x, sg.has_date_x ? nullptr : "Bar", "", 0);
         ImPlot::EndPlot();
     }
 
@@ -149,6 +153,9 @@ void drawRegimesChangePointsTab(const AppState& state) {
                                      ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Amber, ImPlotProp_LineWeight, 1.3f));
             }
         }
+        drawPlotHoverDots(sg.x_axis.data(), sg.x_axis.size(),
+                          {{sg.series_name.c_str(), sg.prices.data(), sg.prices.size(), ThemePalette::Cobalt, "", "", -1, nullptr}},
+                          sg.has_date_x, sg.has_date_x ? nullptr : "Bar", "", 0);
         ImPlot::EndPlot();
     }
 
@@ -169,6 +176,12 @@ void drawRegimesChangePointsTab(const AppState& state) {
                              static_cast<int>(T),
                              ImPlotSpec(ImPlotProp_LineColor, kRegCols[k], ImPlotProp_LineWeight, lw * 0.9f));
         }
+        std::vector<HoverSeries> hhs;
+        for (int k = 0; k < hmm.num_states; ++k) {
+            hhs.push_back({hmm.state_labels[static_cast<size_t>(k)].c_str(),
+                           hmm.posterior_probs[static_cast<size_t>(k)].data(), T, kRegCols[k], "", "", 3, nullptr});
+        }
+        drawPlotHoverDots(sg.x_axis.data() + offset, T, hhs, sg.has_date_x, sg.has_date_x ? nullptr : "Bar", "", 0);
         ImPlot::EndPlot();
     }
 
@@ -230,6 +243,10 @@ void drawDecompFftTab(const AppState& state) {
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Cobalt, ImPlotProp_LineWeight, lw * 0.85f));
         ImPlot::PlotLine("Trend", sg.x_axis.data(), dc.trend.data(), static_cast<int>(dc.trend.size()),
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Amber, ImPlotProp_LineWeight, lw * 1.2f));
+        drawPlotHoverDots(sg.x_axis.data(), sg.x_axis.size(), {
+            {"Observed", sg.prices.data(), sg.prices.size(), ThemePalette::Cobalt, "", "", -1, nullptr},
+            {"Trend", dc.trend.data(), dc.trend.size(), ThemePalette::Amber, "", "", -1, nullptr}
+        }, sg.has_date_x, sg.has_date_x ? nullptr : "Bar", "", 0);
         ImPlot::EndPlot();
     }
 
@@ -255,6 +272,9 @@ void drawDecompFftTab(const AppState& state) {
                                     ImPlotSpec(ImPlotProp_Marker, ImPlotMarker_Diamond, ImPlotProp_MarkerSize, dp(5.5f),
                                                ImPlotProp_MarkerFillColor, ThemePalette::Amber, ImPlotProp_LineColor, ThemePalette::Amber));
             }
+            drawPlotHoverDots(sp.frequencies.data(), sp.frequencies.size(),
+                              {{"Spectral Power", sp.power.data(), sp.power.size(), ThemePalette::Violet, "", "", -1, nullptr}},
+                              false, "Freq", "", 4);
         }
         ImPlot::EndPlot();
     }
@@ -274,6 +294,12 @@ void drawDecompFftTab(const AppState& state) {
         ImPlot::PlotLine("Cyclical / Remainder", sg.x_axis.data(), dc.remainder.data(),
                          static_cast<int>(dc.remainder.size()),
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::CoralRose, ImPlotProp_LineWeight, lw * 0.85f));
+        std::vector<HoverSeries> dchs;
+        if (sg.decomp_mode == 0 && dc.seasonal_period > 1) {
+            dchs.push_back({"Seasonal", dc.seasonal.data(), dc.seasonal.size(), ThemePalette::MintTeal, "", "", -1, nullptr});
+        }
+        dchs.push_back({"Remainder", dc.remainder.data(), dc.remainder.size(), ThemePalette::CoralRose, "", "", -1, nullptr});
+        drawPlotHoverDots(sg.x_axis.data(), sg.x_axis.size(), dchs, sg.has_date_x, sg.has_date_x ? nullptr : "Bar", "", 0);
         ImPlot::EndPlot();
     }
 }
@@ -323,6 +349,11 @@ void drawIndicatorsAnomaliesTab(const AppState& state) {
                                 ImPlotSpec(ImPlotProp_Marker, ImPlotMarker_Up, ImPlotProp_MarkerSize, dp(5.0f),
                                            ImPlotProp_MarkerFillColor, ThemePalette::Violet, ImPlotProp_LineColor, ThemePalette::Violet));
         }
+        drawPlotHoverDots(sg.x_axis.data(), sg.x_axis.size(), {
+            {"Price", sg.prices.data(), sg.prices.size(), ThemePalette::Cobalt, "", "", -1, nullptr},
+            {"EMA Fast", ind.ema_fast.data(), ind.ema_fast.size(), ThemePalette::MintTeal, "", "", -1, nullptr},
+            {"EMA Slow", ind.ema_slow.data(), ind.ema_slow.size(), ThemePalette::Amber, "", "", -1, nullptr}
+        }, sg.has_date_x, sg.has_date_x ? nullptr : "Bar", "", 0);
         ImPlot::EndPlot();
     }
 
@@ -337,6 +368,9 @@ void drawIndicatorsAnomaliesTab(const AppState& state) {
         ImPlot::PlotInfLines("Oversold", &os, 1, ImPlotSpec(ImPlotProp_LineColor, ThemePalette::MintTeal, ImPlotProp_Flags, ImPlotInfLinesFlags_Horizontal));
         ImPlot::PlotLine("RSI", sg.x_axis.data(), ind.rsi.data(), static_cast<int>(ind.rsi.size()),
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Violet, ImPlotProp_LineWeight, lw));
+        drawPlotHoverDots(sg.x_axis.data(), sg.x_axis.size(),
+                          {{"RSI", ind.rsi.data(), ind.rsi.size(), ThemePalette::Violet, "", "", 2, nullptr}},
+                          sg.has_date_x, sg.has_date_x ? nullptr : "Bar", "", 0);
         ImPlot::EndPlot();
     }
 
@@ -356,6 +390,11 @@ void drawIndicatorsAnomaliesTab(const AppState& state) {
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Cobalt, ImPlotProp_LineWeight, lw));
         ImPlot::PlotLine("Signal (9)", sg.x_axis.data(), ind.macd_signal.data(), N,
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Amber, ImPlotProp_LineWeight, lw * 0.9f));
+        drawPlotHoverDots(sg.x_axis.data(), sg.x_axis.size(), {
+            {"MACD", ind.macd_line.data(), ind.macd_line.size(), ThemePalette::Cobalt, "", "", 3, nullptr},
+            {"Signal", ind.macd_signal.data(), ind.macd_signal.size(), ThemePalette::Amber, "", "", 3, nullptr},
+            {"Histogram", ind.macd_hist.data(), ind.macd_hist.size(), ThemePalette::Violet, "", "", 3, nullptr}
+        }, sg.has_date_x, sg.has_date_x ? nullptr : "Bar", "", 0);
         ImPlot::EndPlot();
     }
 }

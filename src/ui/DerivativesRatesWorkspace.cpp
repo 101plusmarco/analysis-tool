@@ -61,6 +61,10 @@ void drawOptionsGreeksTab(const AppState& state) {
         double cur_s = opt.spot;
         ImPlot::PlotInfLines("Current Spot", &cur_s, 1,
                              ImPlotSpec(ImPlotProp_LineColor, ThemePalette::MintTeal, ImPlotProp_LineWeight, 1.3f));
+        drawPlotHoverDots(spots.data(), spots.size(), {
+            {"Current BSM P&L", cur_pnl.data(), cur_pnl.size(), ThemePalette::Amber, "$", "", 3, nullptr},
+            {"Expiration P&L", exp_pnl.data(), exp_pnl.size(), ThemePalette::Cobalt, "$", "", 3, nullptr}
+        }, false, "Spot $", "", 2);
         ImPlot::EndPlot();
     }
 
@@ -78,6 +82,31 @@ void drawOptionsGreeksTab(const AppState& state) {
         ImPlot::SetAxes(ImAxis_X1, ImAxis_Y2);
         ImPlot::PlotLine("Gamma", spots.data(), gammas.data(), kPts,
                          ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Violet, ImPlotProp_LineWeight, lw));
+
+        if (ImPlot::IsPlotHovered() && !spots.empty()) {
+            const ImPlotPoint mp = ImPlot::GetPlotMousePos(ImAxis_X1, ImAxis_Y1);
+            auto it = std::lower_bound(spots.begin(), spots.end(), mp.x);
+            size_t idx = (it == spots.end()) ? (spots.size() - 1) : static_cast<size_t>(std::distance(spots.begin(), it));
+            if (idx > 0 && std::abs(spots[idx - 1] - mp.x) < std::abs(spots[idx] - mp.x)) --idx;
+
+            ImPlot::SetAxes(ImAxis_X1, ImAxis_Y1);
+            drawPlotDotAt(spots[idx], deltas[idx], ThemePalette::MintTeal);
+            ImPlot::SetAxes(ImAxis_X1, ImAxis_Y2);
+            drawPlotDotAt(spots[idx], gammas[idx], ThemePalette::Violet);
+            if (ImGui::BeginTooltip()) {
+                if (appFonts().mono_regular) ImGui::PushFont(appFonts().mono_regular);
+                ImGui::Text("Spot $%.2f", spots[idx]);
+                ImGui::Separator();
+                ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::MintTeal);
+                ImGui::Text("Delta: %+.4f", deltas[idx]);
+                ImGui::PopStyleColor();
+                ImGui::PushStyleColor(ImGuiCol_Text, ThemePalette::Violet);
+                ImGui::Text("Gamma: %.5f", gammas[idx]);
+                ImGui::PopStyleColor();
+                if (appFonts().mono_regular) ImGui::PopFont();
+                ImGui::EndTooltip();
+            }
+        }
         ImPlot::EndPlot();
     }
 
@@ -183,6 +212,9 @@ void drawIvSmileTab(const AppState& state) {
         double spot = dr.opt_in.spot;
         ImPlot::PlotInfLines("ATM Spot", &spot, 1,
                              ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Cobalt, ImPlotProp_LineWeight, 1.3f));
+        drawPlotHoverDots(ks.data(), ks.size(),
+                          {{"Implied Vol", ivs.data(), ivs.size(), ThemePalette::Amber, "", "%", 2, nullptr}},
+                          false, "Strike $", "", 2);
         ImPlot::EndPlot();
     }
 }
@@ -215,6 +247,10 @@ void drawBondAnalyticsTab(const AppState& state) {
         ImPlot::PlotScatter("Current Bond", &cy, &cp, 1,
                             ImPlotSpec(ImPlotProp_Marker, ImPlotMarker_Diamond, ImPlotProp_MarkerSize, dp(6.0f),
                                        ImPlotProp_MarkerFillColor, ThemePalette::Amber, ImPlotProp_LineColor, ThemePalette::Amber));
+        drawPlotHoverDots(b.curve_yields.data(), b.curve_yields.size(), {
+            {"Exact Bond Price", b.curve_prices.data(), b.curve_prices.size(), ThemePalette::Cobalt, "$", "", 2, nullptr},
+            {"Duration Tangent", tang.data(), tang.size(), ThemePalette::TextSecondary, "$", "", 2, nullptr}
+        }, false, "YTM", "%", 2);
         ImPlot::EndPlot();
     }
 
@@ -304,6 +340,11 @@ void drawExoticsAndStochVolTab(const AppState& state) {
                 ImPlot::PlotLine("Heston Stoch-Vol Skew", ks.data(), heston_iv.data(), static_cast<int>(ks.size()),
                                  ImPlotSpec(ImPlotProp_LineColor, ThemePalette::Amber, ImPlotProp_LineWeight, lw * 1.1f));
             }
+            std::vector<HoverSeries> svhs;
+            svhs.push_back({"Market Smile", mkt_iv.data(), mkt_iv.size(), ThemePalette::Cobalt, "", "%", 2, nullptr});
+            if (sabr_iv.size() == ks.size()) svhs.push_back({"SABR Fit", sabr_iv.data(), sabr_iv.size(), ThemePalette::MintTeal, "", "%", 2, nullptr});
+            if (heston_iv.size() == ks.size()) svhs.push_back({"Heston Skew", heston_iv.data(), heston_iv.size(), ThemePalette::Amber, "", "%", 2, nullptr});
+            drawPlotHoverDots(ks.data(), ks.size(), svhs, false, "Strike $", "", 2);
         }
         ImPlot::EndPlot();
     }
@@ -406,6 +447,13 @@ void drawNelsonSiegelTab(const AppState& state) {
                             static_cast<int>(ns.obs_tenors.size()),
                             ImPlotSpec(ImPlotProp_Marker, ImPlotMarker_Circle, ImPlotProp_MarkerSize, dp(5.5f),
                                        ImPlotProp_MarkerFillColor, ThemePalette::MintTeal, ImPlotProp_LineColor, ThemePalette::MintTeal));
+        std::vector<HoverSeries> ychs;
+        ychs.push_back({"Nelson-Siegel Spot", spot_pct.data(), spot_pct.size(), ThemePalette::Cobalt, "", "%", 3, ns.grid_tenors.data()});
+        if (nss.ok && nss_spot_pct.size() == nss.grid_tenors.size()) {
+            ychs.push_back({"Svensson (6F) Spot", nss_spot_pct.data(), nss_spot_pct.size(), ThemePalette::Violet, "", "%", 3, nss.grid_tenors.data()});
+        }
+        ychs.push_back({"Implied Forward", fwd_pct.data(), fwd_pct.size(), ThemePalette::Amber, "", "%", 3, ns.grid_tenors.data()});
+        drawPlotHoverDots(nullptr, 0, ychs, false, "Tenor", "Y", 2);
         ImPlot::EndPlot();
     }
 
