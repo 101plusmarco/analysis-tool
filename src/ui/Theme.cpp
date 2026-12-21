@@ -84,7 +84,8 @@ int formatAxisCompact(double value, char* buff, int size, void* /*user_data*/) {
     if (av >= 100.0) return std::snprintf(buff, static_cast<size_t>(size), "%.0f", value);
     if (av >= 1.0)   return std::snprintf(buff, static_cast<size_t>(size), "%.2f", value);
     if (av >= 0.01)  return std::snprintf(buff, static_cast<size_t>(size), "%.3f", value);
-    return std::snprintf(buff, static_cast<size_t>(size), "%.4f", value);
+    if (av >= 1e-3)  return std::snprintf(buff, static_cast<size_t>(size), "%.4f", value);
+    return std::snprintf(buff, static_cast<size_t>(size), "%.2g", value);
 }
 
 std::string formatFinancialNumber(double value, double magnitude_ref) {
@@ -255,7 +256,11 @@ void drawPlotHoverDots(const double* shared_xs,
             std::string val_str;
             if (s.precision >= 0) {
                 char vbuf[64];
-                std::snprintf(vbuf, sizeof(vbuf), "%.*f", s.precision, hit.y);
+                if (std::isfinite(hit.y) && hit.y != 0.0 && std::abs(hit.y) < 1e-3 && s.precision >= 3) {
+                    std::snprintf(vbuf, sizeof(vbuf), "%.4g", hit.y);
+                } else {
+                    std::snprintf(vbuf, sizeof(vbuf), "%.*f", s.precision, hit.y);
+                }
                 val_str = vbuf;
             } else {
                 val_str = formatFinancialNumber(hit.y);

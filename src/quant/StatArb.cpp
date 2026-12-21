@@ -53,6 +53,7 @@ std::vector<double> toDiffOrReturns(const std::vector<double>& s, size_t limit) 
 
 } // namespace
 
+// Granger "causality" (predictive precedence, not actual causation, despite how the slide deck phrases it)
 GrangerTestResult runGrangerCausality(const std::string& x_name,
                                       const std::vector<double>& x_series,
                                       const std::string& y_name,
@@ -199,11 +200,11 @@ PairCointegrationResult runEngleGrangerCointegration(const std::string& name_y,
     s_mean /= static_cast<double>(n);
     double s_var = 0.0;
     for (double v : res.spread) s_var += (v - s_mean) * (v - s_mean);
-    const double s_sd = std::sqrt(std::max(s_var / static_cast<double>(n - 1), 1e-18));
+    const double spread_sigma = std::sqrt(std::max(s_var / static_cast<double>(n - 1), 1e-18));
 
     res.zscore_series.resize(n);
     for (size_t i = 0; i < n; ++i) {
-        res.zscore_series[i] = (res.spread[i] - s_mean) / s_sd;
+        res.zscore_series[i] = (res.spread[i] - s_mean) / spread_sigma;
     }
     res.current_zscore = res.zscore_series.back();
 
@@ -222,9 +223,10 @@ PairCointegrationResult runEngleGrangerCointegration(const std::string& name_y,
         Xou(static_cast<Eigen::Index>(i - 1), 1) = res.spread[i - 1];
         You(static_cast<Eigen::Index>(i - 1)) = res.spread[i] - res.spread[i - 1];
     }
-    const OlsResult ou = solveOls(Xou, You);
-    if (ou.ok) {
-        res.ou_theta = ou.beta(1);
+    const OlsResult ou_reversion = solveOls(Xou, You);
+    if (ou_reversion.ok) {
+        res.ou_theta = ou_reversion.beta(1);
+        // Non-negative theta means the spread diverges: less stat-arb, more unhedged prayer
         if (res.ou_theta < -1e-6) {
             res.ou_half_life = -std::log(2.0) / res.ou_theta;
         }
@@ -278,6 +280,7 @@ StatArbScanReport scanStatArbPairs(const std::vector<std::string>& asset_names,
         }
     }
 
+    // Sort by p-value so the most convincingly data-mined pair floats to the top
     std::sort(rep.pairs.begin(), rep.pairs.end(),
               [](const PairCointegrationResult& a, const PairCointegrationResult& b) {
                   return a.eg_pvalue < b.eg_pvalue;

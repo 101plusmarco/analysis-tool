@@ -1,5 +1,6 @@
 #include "data/Parsers.h"
 
+#include "data/StataDta.h"
 #include "quant/ParallelFor.h"
 
 #include <OpenXLSX.hpp>
@@ -1185,6 +1186,9 @@ LoadResult loadWorkbookFromFile(const std::string& filepath) {
 
     if (ext == ".xlsx") {
         return loadXlsxFile(filepath);
+    }
+    if (ext == ".dta") {
+        return loadStataDtaFile(filepath);
     }
 
     // Zero-copy OS memory-mapped ingestion for delimited files (.csv / .tsv / .txt)

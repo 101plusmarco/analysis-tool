@@ -259,7 +259,7 @@ CovarianceEstimate estimateCovariance(const Eigen::MatrixXd& returns_T_x_N,
     Eigen::MatrixXd cov_per = sample_per;
 
     if (method == CovarianceMethod::LedoitWolf) {
-        // Ledoit & Wolf (2004) analytical shrinkage toward scaled identity m*I
+        // Ledoit & Wolf (2004): shrink sample covariance toward m*I before Markowitz turns noise into leverage
         const double m = sample_per.trace() / static_cast<double>(N);
         const Eigen::MatrixXd target = m * Eigen::MatrixXd::Identity(N, N);
         const Eigen::MatrixXd diff = sample_per - target;
@@ -284,7 +284,7 @@ CovarianceEstimate estimateCovariance(const Eigen::MatrixXd& returns_T_x_N,
         }
         cov_per = 0.5 * (ew + ew.transpose());
     } else if (method == CovarianceMethod::RmtMarchenkoPastur) {
-        // Convert to correlation matrix, clip eigenvalues <= Marchenko-Pastur edge lambda_+
+        // Clip eigenvalues inside the Marchenko-Pastur bulk so the optimizer stops trading random matrix noise
         Eigen::VectorXd sd = sample_per.diagonal().cwiseMax(1e-16).cwiseSqrt();
         Eigen::MatrixXd corr = sample_per;
         for (Eigen::Index i = 0; i < N; ++i) {
@@ -348,7 +348,7 @@ CovarianceEstimate estimateCovariance(const Eigen::MatrixXd& returns_T_x_N,
         }
     }
 
-    // Symmetrize & add tiny ridge jitter for strict positive definiteness
+    // Symmetrize and add a tiny ridge so collinear assets do not invent negative portfolio variance
     cov_per = 0.5 * (cov_per + cov_per.transpose());
     cov_per.diagonal().array() += 1e-10;
 
@@ -399,7 +399,7 @@ PortfolioSolution optimizeMaxSharpe(const Eigen::MatrixXd& cov,
     double lo = c.min_weight, hi = c.max_weight;
     sanitizeBoxBounds(N, lo, hi);
 
-    // Sweep risk-aversion lambda on log grid + refine with projected gradient ascent on exact Sharpe
+    // Tangency portfolio: optimal in-sample, historically humbling out-of-sample
     double best_sr = -1e18;
     Eigen::VectorXd best_w = projectOntoBoxSimplex(Eigen::VectorXd::Constant(N, 1.0 / static_cast<double>(N)), lo, hi);
 
@@ -567,8 +567,7 @@ PortfolioSolution optimizeRiskParityErc(const Eigen::MatrixXd& cov,
     if (N <= 0 || cov.cols() != N || mu.size() != N || !cov.allFinite() || !mu.allFinite()) return {};
     const double inv_n = 1.0 / static_cast<double>(N);
 
-    // Spinu (2013) exact cyclic coordinate descent for Equal Risk Contribution (ERC):
-    // minimizes 0.5 * y^T Sigma y - (1/N) * sum log(y_i) over y > 0
+    // Spinu (2013) cyclic coordinate descent for ERC: for when you distrust everyone's return forecast, including your own
     Eigen::VectorXd y = cov.diagonal().cwiseMax(1e-12).cwiseSqrt().cwiseInverse();
     y /= std::sqrt(std::max(y.dot(cov * y), 1e-12));
 
@@ -650,7 +649,7 @@ PortfolioSolution optimizeMinCvar(const Eigen::MatrixXd& cov,
     double lo = c.min_weight, hi = c.max_weight;
     sanitizeBoxBounds(N, lo, hi);
 
-    // Initialize from Min-Variance weights (strong warm start for CVaR)
+    // Warm-start from Min-Variance because starting CVaR descent cold is pure deadweight loss
     Eigen::VectorXd w = solveQuadraticBoxSimplex(cov, Eigen::VectorXd::Zero(N), lo, hi, 250);
     const double alpha = std::clamp(c.cvar_confidence, 0.80, 0.99);
     const double inv_tail_T = 1.0 / ((1.0 - alpha) * static_cast<double>(T));

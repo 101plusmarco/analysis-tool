@@ -15,9 +15,10 @@ BudgetWaterfallReport computeBudgetWaterfall(const BudgetVarianceInputs& in) {
     }
 
     const double rev_var = in.actual_revenue - in.budget_revenue;
-    const double share = std::clamp(in.revenue_price_mix_share, 0.0, 1.0);
-    const double vol_var = rev_var * (1.0 - share);
-    const double mix_var = rev_var * share;
+    // Split revenue variance between volume and price/mix; the board deck will blame mix either way
+    const double mix_share = std::clamp(in.revenue_price_mix_share, 0.0, 1.0);
+    const double vol_var = rev_var * (1.0 - mix_share);
+    const double mix_var = rev_var * mix_share;
 
     // Cost variances: positive delta = favorable cost savings (Budget - Actual)
     const double cogs_var = in.budget_cogs - in.actual_cogs;
@@ -51,14 +52,14 @@ BreakEvenReport computeBreakEvenAnalysis(const BreakEvenInputs& in) {
         !std::isfinite(in.fixed_costs) || !std::isfinite(in.current_units)) {
         return rep;
     }
-    const double cm = in.unit_price - in.unit_variable_cost;
-    if (in.unit_price <= 1e-9 || cm <= 1e-9 || in.fixed_costs < 0.0 || in.current_units < 0.0) {
+    const double unit_contrib_margin = in.unit_price - in.unit_variable_cost;
+    if (in.unit_price <= 1e-9 || unit_contrib_margin <= 1e-9 || in.fixed_costs < 0.0 || in.current_units < 0.0) {
         return rep;
     }
 
-    rep.contribution_margin_unit = cm;
-    rep.contribution_margin_ratio = cm / in.unit_price;
-    rep.breakeven_units = in.fixed_costs / cm;
+    rep.contribution_margin_unit = unit_contrib_margin;
+    rep.contribution_margin_ratio = unit_contrib_margin / in.unit_price;
+    rep.breakeven_units = in.fixed_costs / unit_contrib_margin;
     rep.breakeven_revenue = rep.breakeven_units * in.unit_price;
 
     rep.current_revenue = in.current_units * in.unit_price;
@@ -68,11 +69,12 @@ BreakEvenReport computeBreakEvenAnalysis(const BreakEvenInputs& in) {
     if (rep.current_revenue > 1e-9) {
         rep.margin_of_safety_pct = 100.0 * (rep.current_revenue - rep.breakeven_revenue) / rep.current_revenue;
     }
-    const double total_cm = in.current_units * cm;
+    const double total_cm = in.current_units * unit_contrib_margin;
     if (std::abs(rep.current_operating_profit) > 1e-9) {
         rep.degree_of_operating_leverage = total_cm / rep.current_operating_profit;
     }
 
+    // Extend past breakeven so the hockey stick has somewhere to live
     const double max_u = std::max(rep.breakeven_units * 1.9, in.current_units * 1.4);
     constexpr size_t kPts = 41;
     rep.curve_units.resize(kPts);
@@ -117,7 +119,7 @@ SaasUnitInputs extractSaasInputsFromWorkbook(const data::Workbook& wb, bool* fou
 
     if (!mrr_col) return out;
 
-    auto lastFinite = [](const data::Column* c, double fb) {
+    auto lastSurvivingValue = [](const data::Column* c, double fb) {
         if (!c) return fb;
         for (size_t i = c->numeric_values.size(); i-- > 0;) {
             if (std::isfinite(c->numeric_values[i])) return c->numeric_values[i];
@@ -126,7 +128,7 @@ SaasUnitInputs extractSaasInputsFromWorkbook(const data::Workbook& wb, bool* fou
     };
 
     const size_t n = mrr_col->numeric_values.size();
-    out.current_mrr = lastFinite(mrr_col, out.current_mrr);
+    out.current_mrr = lastSurvivingValue(mrr_col, out.current_mrr);
     if (n > 12) {
         for (size_t i = n - 13; i < n; ++i) {
             if (std::isfinite(mrr_col->numeric_values[i])) {
@@ -138,12 +140,13 @@ SaasUnitInputs extractSaasInputsFromWorkbook(const data::Workbook& wb, bool* fou
         out.prior_year_mrr = out.current_mrr * 0.78;
     }
 
-    out.monthly_churn_rate = std::clamp(lastFinite(churn_col, 0.025), 0.002, 0.25);
-    out.cac = std::max(100.0, lastFinite(cac_col, 2500.0));
-    out.monthly_net_burn = lastFinite(burn_col, 25000.0);
+    // Fallback defaults for missing SaaS telemetry, calibrated to a polite Series B pitch deck
+    out.monthly_churn_rate = std::clamp(lastSurvivingValue(churn_col, 0.025), 0.002, 0.25);
+    out.cac = std::max(100.0, lastSurvivingValue(cac_col, 2500.0));
+    out.monthly_net_burn = lastSurvivingValue(burn_col, 25000.0);
 
-    const double last_mkt = lastFinite(mkt_col, 90000.0);
-    const double last_new = std::max(1.0, lastFinite(new_cust_col, 60.0));
+    const double last_mkt = lastSurvivingValue(mkt_col, 90000.0);
+    const double last_new = std::max(1.0, lastSurvivingValue(new_cust_col, 60.0));
     out.quarterly_sales_mkt = last_mkt * 3.0;
     if (n >= 4 && std::isfinite(mrr_col->numeric_values[n - 4])) {
         out.quarterly_net_new_arr = (out.current_mrr - mrr_col->numeric_values[n - 4]) * 12.0;
@@ -192,6 +195,7 @@ SaasUnitEconomicsReport computeSaasUnitEconomics(const SaasUnitInputs& in) {
     if (in.monthly_net_burn > 1e-6) {
         rep.runway_months = std::max(0.0, in.cash_balance / in.monthly_net_burn);
     } else {
+        // Cash-flow positive: theoretically infinite runway, ceteris paribus
         rep.runway_months = std::numeric_limits<double>::infinity();
     }
 

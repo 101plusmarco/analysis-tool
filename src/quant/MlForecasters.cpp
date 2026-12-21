@@ -270,7 +270,7 @@ ForecastResult fitRegularizedLinear(const std::vector<double>& y,
         }
     }
 
-    // Decide differencing if enabled and series appears non-stationary
+    // Skip differencing if ADF already rejects a unit root; no need to over-difference stationary data
     bool do_diff = cfg.use_differencing;
     if (do_diff) {
         const auto adf = runAdfTest(y, false);
@@ -346,6 +346,7 @@ ForecastResult fitRegularizedLinear(const std::vector<double>& y,
             var += d * d;
         }
         f_mean[j] = mean;
+        // Floor feature std so constant columns do not blow up standardization
         f_sd[j] = std::max(std::sqrt(var / static_cast<double>(m_rows)), 1e-9);
         for (size_t r = 0; r < m_rows; ++r) {
             X(static_cast<Eigen::Index>(r), static_cast<Eigen::Index>(j)) = (raw_X[r][j] - f_mean[j]) / f_sd[j];
@@ -557,6 +558,7 @@ ForecastResult fitNativeGbdt(const std::vector<double>& y,
 
     const int n_trees = std::clamp(cfg.n_estimators, 10, 200);
     const int max_depth = std::clamp(cfg.max_depth, 1, 5);
+    // Keep leaves populated so boosted trees cannot memorize single macro prints
     const int min_leaf = std::clamp(cfg.min_samples_leaf, 2, static_cast<int>(m_rows / 4));
     const double lr = std::clamp(cfg.learning_rate, 0.01, 0.5);
     const double reg_lam = std::max(0.1, cfg.reg_lambda);
@@ -587,7 +589,7 @@ ForecastResult fitNativeGbdt(const std::vector<double>& y,
         res.fitted[orig_t] = do_diff ? (y[orig_t - 1] + preds[r]) : preds[r];
     }
 
-    // Mildly inflate in-sample residual variance for realistic out-of-sample tree intervals
+    // Inflate in-sample tree variance by 25% because GBDTs are famously optimistic about their own residuals
     const double sigma2 = std::max(sse / static_cast<double>(m_rows), 1e-18) * 1.25;
 
     std::vector<double> hist = series;

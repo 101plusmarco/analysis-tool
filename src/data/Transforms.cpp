@@ -6,6 +6,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace fiskal::data {
@@ -390,6 +391,7 @@ DataTable applyImputation(const DataTable& input, ImputationMethod method) {
         auto& vals = col.numeric_values;
 
         if (method == ImputationMethod::ForwardFill) {
+            // Carry last observation forward: the classic way to make private funds look low-volatility
             double last_valid = kNaN;
             for (size_t i = 0; i < n; ++i) {
                 if (std::isfinite(vals[i])) {
@@ -559,6 +561,7 @@ DataTable applyResampling(const DataTable& input, ResampleFrequency freq, Resamp
 }
 
 DataTable applyWinsorization(const DataTable& input, double tail_fraction) {
+    // Clip both tails so extreme prints stop dominating sample moments (econometrics calls it robustness; risk desks call it denial)
     if (input.empty() || !std::isfinite(tail_fraction) || tail_fraction <= 0.0) return input;
     const double p_low = std::clamp(tail_fraction, 0.0, 0.25);
     const double p_high = 1.0 - p_low;
@@ -624,7 +627,7 @@ double estimateBoxCoxLambda(const std::vector<double>& values) {
         return std::isfinite(ll) ? ll : -std::numeric_limits<double>::infinity();
     };
 
-    // Coarse grid search over [-2, 2] then golden-section refinement
+    // Coarse grid over [-2, 2] plus golden-section refinement to coax skewed series into looking vaguely normal
     double best_lam = 1.0;
     double best_ll = -std::numeric_limits<double>::infinity();
     for (int k = -40; k <= 40; ++k) {
@@ -784,6 +787,225 @@ const char* seriesTransformLabel(SeriesTransform t) noexcept {
         case SeriesTransform::BoxCox:          return "Box-Cox Power";
     }
     return "Raw Level";
+}
+
+DataTable collapseGroupBy(const DataTable& input,
+                          const std::string& group_col_name,
+                          CollapseStat stat,
+                          std::string& error_out) {
+    DataTable out;
+    if (input.empty()) {
+        error_out = "Input table is empty.";
+        return out;
+    }
+    const int g_idx = input.findColumnIndex(group_col_name);
+    if (g_idx < 0) {
+        error_out = "Group column not found: " + group_col_name;
+        return out;
+    }
+
+    const size_t nrows = input.rowCount();
+    const auto& gcol = input.columns[static_cast<size_t>(g_idx)];
+    std::vector<std::string> group_keys;
+    std::unordered_map<std::string, std::vector<size_t>> buckets;
+    for (size_t r = 0; r < nrows; ++r) {
+        const std::string key = gcol.displayValue(r);
+        if (key.empty()) continue;
+        if (buckets.find(key) == buckets.end()) group_keys.push_back(key);
+        buckets[key].push_back(r);
+    }
+    if (group_keys.empty()) {
+        error_out = "No non-empty group keys found.";
+        return out;
+    }
+
+    out.name = input.name + "_collapsed";
+    Column grp_out;
+    grp_out.name = gcol.name;
+    grp_out.type = ColumnType::Text;
+    grp_out.numeric_values.assign(group_keys.size(), kNaN);
+    grp_out.raw_values = group_keys;
+    out.columns.push_back(std::move(grp_out));
+
+    Column cnt_out;
+    cnt_out.name = "N_Obs";
+    cnt_out.type = ColumnType::Numeric;
+    cnt_out.numeric_values.resize(group_keys.size(), 0.0);
+    cnt_out.raw_values.resize(group_keys.size());
+    for (size_t gi = 0; gi < group_keys.size(); ++gi) {
+        const double cnt = static_cast<double>(buckets[group_keys[gi]].size());
+        cnt_out.numeric_values[gi] = cnt;
+        cnt_out.raw_values[gi] = std::to_string(buckets[group_keys[gi]].size());
+    }
+    out.columns.push_back(std::move(cnt_out));
+
+    for (size_t c = 0; c < input.columns.size(); ++c) {
+        if (static_cast<int>(c) == g_idx || input.columns[c].type != ColumnType::Numeric) continue;
+        const auto& sc = input.columns[c];
+        Column dc;
+        dc.name = sc.name;
+        dc.type = ColumnType::Numeric;
+        dc.is_percent_formatted = sc.is_percent_formatted;
+        dc.is_currency_formatted = sc.is_currency_formatted;
+        dc.numeric_values.assign(group_keys.size(), kNaN);
+        dc.raw_values.resize(group_keys.size());
+
+        std::vector<double> vals;
+        for (size_t gi = 0; gi < group_keys.size(); ++gi) {
+            vals.clear();
+            for (size_t r : buckets[group_keys[gi]]) {
+                const double v = sc.numeric_values[r];
+                if (std::isfinite(v)) vals.push_back(v);
+            }
+            if (vals.empty()) continue;
+            double agg_v = kNaN;
+            if (stat == CollapseStat::Count) {
+                agg_v = static_cast<double>(vals.size());
+            } else if (stat == CollapseStat::Sum || stat == CollapseStat::Mean) {
+                double s = 0.0;
+                for (double v : vals) s += v;
+                agg_v = (stat == CollapseStat::Sum) ? s : (s / static_cast<double>(vals.size()));
+            } else if (stat == CollapseStat::Min) {
+                agg_v = *std::min_element(vals.begin(), vals.end());
+            } else if (stat == CollapseStat::Max) {
+                agg_v = *std::max_element(vals.begin(), vals.end());
+            } else if (stat == CollapseStat::Median) {
+                std::sort(vals.begin(), vals.end());
+                agg_v = computeQuantileSorted(vals, 0.5);
+            }
+            dc.numeric_values[gi] = agg_v;
+            dc.raw_values[gi] = formatNumericCell(agg_v, dc.is_percent_formatted, dc.is_currency_formatted);
+        }
+        out.columns.push_back(std::move(dc));
+    }
+
+    out.assignDefaultRoles();
+    return out;
+}
+
+DataTable addPanelLagOrDiff(const DataTable& input,
+                            const std::string& entity_col_name,
+                            const std::string& time_col_name,
+                            const std::string& value_col_name,
+                            int lag_k,
+                            bool compute_diff,
+                            std::string& error_out) {
+    if (input.empty() || lag_k < 1) {
+        error_out = "Invalid table or lag order (must be >= 1).";
+        return {};
+    }
+    const int e_idx = input.findColumnIndex(entity_col_name);
+    const int t_idx = input.findColumnIndex(time_col_name);
+    const int v_idx = input.findColumnIndex(value_col_name);
+    if (e_idx < 0 || t_idx < 0 || v_idx < 0) {
+        error_out = "Entity, time, or value column not found.";
+        return {};
+    }
+
+    DataTable out = input;
+    const size_t nrows = out.rowCount();
+    const auto& ecol = out.columns[static_cast<size_t>(e_idx)];
+    const auto& tcol = out.columns[static_cast<size_t>(t_idx)];
+    const auto& vcol = out.columns[static_cast<size_t>(v_idx)];
+
+    std::unordered_map<std::string, std::vector<size_t>> by_entity;
+    for (size_t r = 0; r < nrows; ++r) {
+        by_entity[ecol.displayValue(r)].push_back(r);
+    }
+
+    Column derived;
+    derived.name = (compute_diff ? ("D" + std::to_string(lag_k) + "_") : ("L" + std::to_string(lag_k) + "_")) + vcol.name;
+    derived.type = ColumnType::Numeric;
+    derived.role = ColumnRole::Feature;
+    derived.compact_storage = vcol.compact_storage;
+    derived.numeric_values.assign(nrows, kNaN);
+
+    for (auto& [ekey, rows] : by_entity) {
+        std::stable_sort(rows.begin(), rows.end(), [&](size_t a, size_t b) {
+            const double ta = (a < tcol.numeric_values.size()) ? tcol.numeric_values[a] : kNaN;
+            const double tb = (b < tcol.numeric_values.size()) ? tcol.numeric_values[b] : kNaN;
+            if (std::isfinite(ta) && std::isfinite(tb)) return ta < tb;
+            return tcol.displayValue(a) < tcol.displayValue(b);
+        });
+        for (size_t i = static_cast<size_t>(lag_k); i < rows.size(); ++i) {
+            const double cur = vcol.numeric_values[rows[i]];
+            const double prv = vcol.numeric_values[rows[i - static_cast<size_t>(lag_k)]];
+            if (std::isfinite(cur) && std::isfinite(prv)) {
+                derived.numeric_values[rows[i]] = compute_diff ? (cur - prv) : prv;
+            }
+        }
+    }
+    syncRawValuesFromNumeric(derived);
+    out.columns.push_back(std::move(derived));
+    return out;
+}
+
+DataTable reshapeWideToLong(const DataTable& input,
+                            const std::string& id_col_name,
+                            const std::vector<std::string>& value_col_names,
+                            const std::string& variable_col_name,
+                            const std::string& value_out_name,
+                            std::string& error_out) {
+    DataTable out;
+    if (input.empty() || value_col_names.empty()) {
+        error_out = "Empty table or value column list for reshape.";
+        return out;
+    }
+    const int id_idx = input.findColumnIndex(id_col_name);
+    if (id_idx < 0) {
+        error_out = "ID column not found: " + id_col_name;
+        return out;
+    }
+    std::vector<int> v_indices;
+    for (const auto& vn : value_col_names) {
+        const int idx = input.findColumnIndex(vn);
+        if (idx >= 0) v_indices.push_back(idx);
+    }
+    if (v_indices.empty()) {
+        error_out = "No valid value columns found for reshape.";
+        return out;
+    }
+
+    const size_t nrows = input.rowCount();
+    const size_t out_n = nrows * v_indices.size();
+    const auto& id_src = input.columns[static_cast<size_t>(id_idx)];
+
+    Column c_id;
+    c_id.name = id_src.name;
+    c_id.type = id_src.type;
+    c_id.numeric_values.reserve(out_n);
+    c_id.raw_values.reserve(out_n);
+
+    Column c_var;
+    c_var.name = variable_col_name.empty() ? "Variable" : variable_col_name;
+    c_var.type = ColumnType::Text;
+    c_var.numeric_values.assign(out_n, kNaN);
+    c_var.raw_values.reserve(out_n);
+
+    Column c_val;
+    c_val.name = value_out_name.empty() ? "Value" : value_out_name;
+    c_val.type = ColumnType::Numeric;
+    c_val.numeric_values.reserve(out_n);
+    c_val.raw_values.reserve(out_n);
+
+    for (size_t r = 0; r < nrows; ++r) {
+        for (int vi : v_indices) {
+            const auto& vc = input.columns[static_cast<size_t>(vi)];
+            c_id.numeric_values.push_back(id_src.numeric_values[r]);
+            c_id.raw_values.push_back(id_src.displayValue(r));
+            c_var.raw_values.push_back(vc.name);
+            const double v = vc.numeric_values[r];
+            c_val.numeric_values.push_back(v);
+            c_val.raw_values.push_back(vc.displayValue(r));
+        }
+    }
+
+    out.name = input.name + "_long";
+    out.columns.push_back(std::move(c_id));
+    out.columns.push_back(std::move(c_var));
+    out.columns.push_back(std::move(c_val));
+    out.assignDefaultRoles();
+    return out;
 }
 
 } // namespace fiskal::data

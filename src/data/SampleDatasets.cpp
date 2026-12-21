@@ -103,7 +103,7 @@ Workbook buildMultiAssetBasket() {
         const double z_gold = 0.12 * z_mkt - 0.30 * z_bond + 0.9463 * zdist(rng);
         const double z_btc = 0.50 * z_mkt + 0.8660 * zdist(rng);
 
-        // Fat-tail jump shock on two historical-style stress days
+        // Two fat-tail gap-down days so parametric VaR models have something to apologize for
         double jump = 0.0;
         if (i == 275) jump = -0.048;
         if (i == 552) jump = -0.056;
@@ -361,7 +361,7 @@ Workbook buildSovereignYieldMacro() {
         const double ts = makeUtcTimestamp(y, m, 28);
         const double t = static_cast<double>(i);
 
-        // Policy cycle: ZIRP (0..13), rapid hike & inversion (14..32), plateau (33..44), easing & steepening (45..59)
+        // Policy cycle: ZIRP (0..13), "transitory" inflation & hike cycle (14..31), plateau (32..44), easing (45..59)
         double ff = 0.0010;
         if (i >= 14 && i <= 31) {
             ff = 0.0010 + 0.0525 * static_cast<double>(i - 13) / 18.0;
@@ -406,6 +406,108 @@ Workbook buildSovereignYieldMacro() {
     return wb;
 }
 
+Workbook buildPanelEconometricsLab() {
+    Workbook wb;
+    wb.source_name = "Sample: Corporate Panel & Policy Lab (240 Firm-Years)";
+    wb.active_sheet_index = 0;
+
+    // 20 firms x 12 years = 240 balanced panel observations with known DGP for FE/RE,
+    // 2SLS IV (endogenous RD_Intensity instrumented by Tax_Credit), DiD Event Study
+    // (policy shock at Year >= 2019 for treated firms), Sharp RDD (Grant_Score cutoff 50),
+    // Logit/Probit (Default_Flag), Count (Patents), and Cox Survival (Duration_M, Event).
+    DataTable panel;
+    panel.name = "Firm_Panel";
+    const std::vector<std::string> headers = {
+        "Firm", "Year", "ROA", "RD_Intensity", "Leverage", "Log_Assets",
+        "Tax_Credit_IV", "Treated", "Post", "Rel_Time", "Grant_Score",
+        "Default_Flag", "Patents", "Survival_M", "Exit_Event"
+    };
+    panel.columns.resize(headers.size());
+    constexpr int kFirms = 20;
+    constexpr int kYears = 12;
+    constexpr size_t kN = static_cast<size_t>(kFirms * kYears);
+    for (size_t c = 0; c < headers.size(); ++c) {
+        panel.columns[c].name = headers[c];
+        panel.columns[c].raw_values.resize(kN);
+    }
+
+    std::mt19937 rng(20261220);
+    std::normal_distribution<double> z(0.0, 1.0);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    size_t row = 0;
+    for (int f = 0; f < kFirms; ++f) {
+        const std::string firm_id = "FIRM_" + std::to_string(101 + f);
+        const double alpha_f = 0.03 * z(rng);        // Unobserved firm fixed effect
+        const bool treated = (f >= 10);              // Half treated starting in 2019
+        const double base_size = 6.5 + 1.2 * u01(rng);
+
+        for (int t = 0; t < kYears; ++t) {
+            const int year = 2013 + t;
+            const double gamma_t = 0.008 * std::sin(0.55 * t) - 0.012 * (year == 2020 ? 1.0 : 0.0);
+            const int post = (year >= 2019) ? 1 : 0;
+            const int rel_t = year - 2019;
+
+            const double log_assets = base_size + 0.07 * t + 0.15 * z(rng);
+            const double lev = std::clamp(0.35 + 0.08 * z(rng) - 0.15 * alpha_f, 0.05, 0.85);
+            const double tax_iv = 0.02 + 0.04 * u01(rng) + (treated && post ? 0.025 : 0.0);
+
+            // Endogenous productivity shock correlated with both RD and ROA so naive OLS walks straight into bias
+            const double u_endog = 0.015 * z(rng);
+            const double rd = std::clamp(0.04 + 0.85 * tax_iv + 0.60 * u_endog + 0.25 * alpha_f + 0.01 * z(rng),
+                                         0.005, 0.30);
+
+            // Running score for Sharp RDD around cutoff = 50 (jump = +0.028 ROA above 50)
+            const double score = 20.0 + 60.0 * u01(rng);
+            const double rdd_jump = (score >= 50.0) ? 0.028 : 0.0;
+
+            // True causal DiD effect ramps from +0.018 to +0.032 post-2019
+            const double did_eff = (treated && post) ? (0.018 + 0.003 * std::min(rel_t, 4)) : 0.0;
+
+            const double roa = 0.055 + alpha_f + gamma_t + 0.45 * rd - 0.09 * lev + 0.008 * log_assets +
+                               did_eff + rdd_jump + 0.80 * u_endog + 0.012 * z(rng);
+
+            // Binary default flag driven by leverage and low ROA (Logit DGP)
+            const double lin_def = -2.2 + 4.2 * lev - 14.0 * roa;
+            const double p_def = 1.0 / (1.0 + std::exp(-lin_def));
+            const int def_flag = (u01(rng) < p_def) ? 1 : 0;
+
+            // Count outcome (Patents) driven by R&D intensity and firm size (Poisson DGP)
+            const double lam_pat = std::exp(0.3 + 8.5 * rd + 0.18 * (log_assets - 6.5));
+            std::poisson_distribution<int> pdist(std::clamp(lam_pat, 0.1, 80.0));
+            const int patents = pdist(rng);
+
+            // Survival duration & exit event driven by leverage and ROA (Cox PH DGP)
+            const double haz = 0.015 * std::exp(2.8 * lev - 8.0 * roa);
+            const double t_raw = -std::log(std::max(1e-6, u01(rng))) / std::max(haz, 1e-5);
+            const double censor_m = 48.0;
+            const int exit_ev = (t_raw <= censor_m) ? 1 : 0;
+            const double surv_m = std::clamp(std::min(t_raw, censor_m), 1.0, censor_m);
+
+            panel.columns[0].raw_values[row] = firm_id;
+            panel.columns[1].raw_values[row] = std::to_string(year);
+            panel.columns[2].raw_values[row] = fmtNum(roa, 5);
+            panel.columns[3].raw_values[row] = fmtNum(rd, 5);
+            panel.columns[4].raw_values[row] = fmtNum(lev, 4);
+            panel.columns[5].raw_values[row] = fmtNum(log_assets, 4);
+            panel.columns[6].raw_values[row] = fmtNum(tax_iv, 5);
+            panel.columns[7].raw_values[row] = std::to_string(treated ? 1 : 0);
+            panel.columns[8].raw_values[row] = std::to_string(post);
+            panel.columns[9].raw_values[row] = std::to_string(rel_t);
+            panel.columns[10].raw_values[row] = fmtNum(score, 2);
+            panel.columns[11].raw_values[row] = std::to_string(def_flag);
+            panel.columns[12].raw_values[row] = std::to_string(patents);
+            panel.columns[13].raw_values[row] = fmtNum(surv_m, 2);
+            panel.columns[14].raw_values[row] = std::to_string(exit_ev);
+            ++row;
+        }
+    }
+
+    panel.inferTypesAndRoles();
+    wb.sheets.push_back(std::move(panel));
+    return wb;
+}
+
 } // namespace
 
 const std::vector<SampleDatasetInfo>& availableSampleDatasets() {
@@ -413,7 +515,8 @@ const std::vector<SampleDatasetInfo>& availableSampleDatasets() {
         {SampleDatasetId::MultiAssetBasket,       "Multi-Asset Market Basket",     "Daily Equities, Bonds, Gold, Crypto + Macro Overlay (2 sheets)"},
         {SampleDatasetId::CorporateFinancials,    "Quarterly Corporate Financials", "Income Statement, Balance Sheet & Cash Flow (3 sheets, 16Q)"},
         {SampleDatasetId::SaasRevenueSeasonality, "Monthly SaaS Revenue",           "60M ARR/MRR with Q4 seasonality, churn, CAC & anomalies"},
-        {SampleDatasetId::SovereignYieldMacro,    "Sovereign Yield Curve & Macro",  "60M US 3M-30Y curve, CPI, Unemployment & Fed Funds"}
+        {SampleDatasetId::SovereignYieldMacro,    "Sovereign Yield Curve & Macro",  "60M US 3M-30Y curve, CPI, Unemployment & Fed Funds"},
+        {SampleDatasetId::PanelEconometricsLab,   "Corporate Panel & Policy Lab",   "20 Firms x 12Y panel with FE, IV, DiD, RDD, Logit, Poisson & Survival"}
     };
     return kList;
 }
@@ -424,6 +527,7 @@ Workbook createSampleDataset(SampleDatasetId id) {
         case SampleDatasetId::CorporateFinancials:    return buildCorporateFinancials();
         case SampleDatasetId::SaasRevenueSeasonality: return buildSaasRevenueSeasonality();
         case SampleDatasetId::SovereignYieldMacro:    return buildSovereignYieldMacro();
+        case SampleDatasetId::PanelEconometricsLab:   return buildPanelEconometricsLab();
     }
     return buildMultiAssetBasket();
 }

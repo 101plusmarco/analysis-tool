@@ -129,13 +129,14 @@ StudentTFit fitStudentTMle(const std::vector<double>& finite_values) {
     var /= static_cast<double>(n);
     const double sd = std::sqrt(std::max(var, 1e-18));
     if (sd <= 1e-12) {
+        // Zero variance series; pretend it is effectively Gaussian with df=30 and move on
         fit.mu = mean;
         fit.scale = 1e-12;
         fit.df = 30.0;
         return fit;
     }
 
-    // Profile likelihood search over log-spaced degrees of freedom nu in [2.1, 100.0]
+    // Profile likelihood over tail heaviness nu in [2.1, 100.0] (2.1 for liquidation cascades, 100 for textbooks)
     static constexpr double kNuGrid[] = {
         2.1, 2.5, 3.0, 3.5, 4.0, 5.0, 6.5, 8.5, 11.0, 15.0, 22.0, 35.0, 60.0, 100.0
     };
@@ -265,7 +266,7 @@ ColumnDescriptiveStats computeColumnStats(const std::string& name, const std::ve
         st.excess_kurtosis = (m4 / nd) / (pop_var * pop_var) - 3.0;
         st.jarque_bera_stat = (nd / 6.0) * (st.skewness * st.skewness +
                                             0.25 * st.excess_kurtosis * st.excess_kurtosis);
-        // Survival function of Chi-square(df=2) is exact: exp(-x / 2)
+        // Survival function of Chi-square(df=2) is exact: exp(-x / 2). Financial returns fail this on sight.
         st.jarque_bera_pvalue = std::exp(-0.5 * std::max(0.0, st.jarque_bera_stat));
         st.reject_normality_5pct = (st.jarque_bera_pvalue < 0.05);
     } else {
@@ -297,7 +298,7 @@ ColumnDescriptiveStats computeColumnStats(const std::string& name, const std::ve
     std::sort(abs_dev.begin(), abs_dev.end());
     st.mad = quantileFromSorted(abs_dev, 0.50);
 
-    // Outlier counts (Tukey IQR fences & Modified Iglewicz-Hoaglin MAD Z-score)
+    // Count observations that violate the Gaussian assumption the risk deck relied on
     const double iqr_lo = st.quantiles.p25 - 1.5 * st.iqr;
     const double iqr_hi = st.quantiles.p75 + 1.5 * st.iqr;
     for (double v : sorted) {
@@ -305,8 +306,8 @@ ColumnDescriptiveStats computeColumnStats(const std::string& name, const std::ve
             ++st.outlier_count_iqr;
         }
         if (st.mad > 1e-15) {
-            const double mod_z = 0.67448975 * std::abs(v - st.median) / st.mad;
-            if (mod_z > 3.5) ++st.outlier_count_mad;
+            const double mad_zscore = 0.67448975 * std::abs(v - st.median) / st.mad;
+            if (mad_zscore > 3.5) ++st.outlier_count_mad;
         }
     }
 

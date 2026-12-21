@@ -39,6 +39,7 @@ double bondPriceAtYield(const BondInputs& in, double y) noexcept {
 
 } // namespace
 
+// Black-Scholes-Merton: constant vol, frictionless markets, and continuous hedging in a spherical-cow universe
 BlackScholesResult priceBlackScholes(const OptionInputs& in) {
     BlackScholesResult res;
     const double S = in.spot;
@@ -102,7 +103,7 @@ ImpliedVolResult solveImpliedVolatility(const OptionInputs& base_in, double mark
         return out;
     }
 
-    // No-arbitrage lower bound check
+    // No-arbitrage lower bound check (free lunches are priced out before root finding)
     const double df_r = std::exp(-base_in.risk_free * base_in.time_years);
     const double df_q = std::exp(-base_in.div_yield * base_in.time_years);
     const double lb = (base_in.type == OptionType::Call)
@@ -132,7 +133,7 @@ ImpliedVolResult solveImpliedVolatility(const OptionInputs& base_in, double mark
             out.converged = true;
             return out;
         }
-        if (bs.vega < 1e-7) break; // Drop to Brent fallback
+        if (bs.vega < 1e-7) break; // Deep ITM/OTM vega vanished; defer to Brent before Newton leaves orbit
         const double next = sigma - diff / bs.vega;
         if (!std::isfinite(next) || next <= 1e-5 || next >= 5.0) break;
         sigma = next;
@@ -217,6 +218,7 @@ BinomialTreeResult priceBinomialTree(const OptionInputs& in, int steps) {
     const double disc = std::exp(-in.risk_free * dt);
     const double growth = std::exp((in.risk_free - in.div_yield) * dt);
     const double p = (growth - d) / (u - d);
+    // Risk-neutral probability escaped (0, 1); discrete lattice admits arbitrage
     if (!std::isfinite(p) || p <= 0.0 || p >= 1.0) return res;
 
     auto payoff = [&](double s) {
@@ -509,7 +511,7 @@ bool extractYieldCurveFromWorkbook(const data::Workbook& wb,
                     for (size_t i = col.numeric_values.size(); i-- > 0;) {
                         double v = col.numeric_values[i];
                         if (std::isfinite(v)) {
-                            if (v > 0.5) v *= 0.01; // convert percent to decimal if unformatted
+                            if (v > 0.5) v *= 0.01; // Assume yields above 50% are percent-quoted, not sovereign hyperinflation
                             found.emplace_back(tm.years, v);
                             break;
                         }
@@ -556,7 +558,7 @@ std::complex<double> hestonCharFunc(std::complex<double> u, const HestonInputs& 
     const double xi2 = xi * xi;
     const double T = in.time_years;
 
-    // Albrecher et al. (2007) "Little Heston Trap" formulation: Re(d) >= 0 and |g| < 1
+    // Albrecher et al. (2007) "Little Heston Trap" formulation so complex log branch cuts do not wreck long tenors
     const std::complex<double> b = in.kappa - in.rho * xi * i * u;
     std::complex<double> d = std::sqrt(b * b + xi2 * (i * u + u * u));
     if (d.real() < 0.0) d = -d;
@@ -918,7 +920,7 @@ AsianResult priceAsianOption(const AsianInputs& in) {
         const size_t p0 = blk * kBlock;
         const size_t p1 = std::min(static_cast<size_t>(n_pairs), p0 + kBlock);
         std::mt19937_64 rng(splitmix64(in.seed ^ (blk * 0xA24BAED4963EE407ULL)));
-        std::normal_distribution<double> zdist(0.0, 1.0);
+        std::normal_distribution<double> brownian_shock(0.0, 1.0);
 
         double local_s = 0.0;
         double local_s2 = 0.0;
@@ -927,7 +929,7 @@ AsianResult priceAsianOption(const AsianInputs& in) {
             double sum_ap = 0.0, sum_am = 0.0;
             double sum_lp = 0.0, sum_lm = 0.0;
             for (int k = 0; k < n_fix; ++k) {
-                const double z = zdist(rng);
+                const double z = brownian_shock(rng);
                 sp *= std::exp(drift_dt + vol_sqdt * z);
                 sm *= std::exp(drift_dt - vol_sqdt * z);
                 sum_ap += sp;

@@ -42,17 +42,18 @@ double approxAdfPValue(double tau, bool include_trend) {
         -4.53, -4.15, -3.96, -3.66, -3.41, -3.13, -2.67, -2.18, -1.69, -0.94
     };
 
-    const auto& grid = include_trend ? kTauTrend : kTauConst;
-    if (tau <= grid.front()) return 0.0005;
-    if (tau >= grid.back()) return 0.99;
+    const auto& tau_anchors = include_trend ? kTauTrend : kTauConst;
+    if (tau <= tau_anchors.front()) return 0.0005;
+    if (tau >= tau_anchors.back()) return 0.99;
 
-    for (size_t i = 0; i + 1 < grid.size(); ++i) {
-        if (tau >= grid[i] && tau <= grid[i + 1]) {
-            const double w = (tau - grid[i]) / (grid[i + 1] - grid[i]);
+    for (size_t i = 0; i + 1 < tau_anchors.size(); ++i) {
+        if (tau >= tau_anchors[i] && tau <= tau_anchors[i + 1]) {
+            const double w = (tau - tau_anchors[i]) / (tau_anchors[i + 1] - tau_anchors[i]);
             const double log_p = std::log(kP[i]) * (1.0 - w) + std::log(kP[i + 1]) * w;
             return std::clamp(std::exp(log_p), 0.0001, 0.9999);
         }
     }
+    // Unreachable unless tau is somehow neither here nor there; return a polite coin flip
     return 0.50;
 }
 
@@ -132,6 +133,7 @@ std::vector<double> computePacf(const std::vector<double>& y, int max_lag) {
             den -= phi_prev[j] * acf[j];
         }
         if (std::abs(den) < 1e-12) {
+            // Singular Toeplitz step; stop before the recursion invents alpha
             pacf[k] = 0.0;
             break;
         }
@@ -159,6 +161,7 @@ AdfTestResult runAdfTest(const std::vector<double>& y, bool include_trend, int m
     }
 
     const int max_feasible = std::max(0, static_cast<int>(n / 3) - 3);
+    // Schwert (1989) rule of thumb, the closest macroeconomists get to a physical constant
     int auto_max_lag = static_cast<int>(std::floor(12.0 * std::pow(static_cast<double>(n) / 100.0, 0.25)));
     auto_max_lag = std::clamp(auto_max_lag, 0, max_feasible);
     const int p_max = (max_lag >= 0) ? std::clamp(max_lag, 0, max_feasible) : auto_max_lag;
@@ -274,18 +277,19 @@ KpssTestResult runKpssTest(const std::vector<double>& y, bool trend_stationary, 
     res.bandwidth_lags = L;
 
     const double nd = static_cast<double>(n);
-    double s2_lr = e.squaredNorm() / nd;
+    double long_run_var = e.squaredNorm() / nd;
     for (int l = 1; l <= L; ++l) {
         const double w = 1.0 - static_cast<double>(l) / static_cast<double>(L + 1);
         double gamma_l = 0.0;
         for (size_t t = static_cast<size_t>(l); t < n; ++t) {
             gamma_l += e(static_cast<Eigen::Index>(t)) * e(static_cast<Eigen::Index>(t - static_cast<size_t>(l)));
         }
-        s2_lr += 2.0 * w * (gamma_l / nd);
+        long_run_var += 2.0 * w * (gamma_l / nd);
     }
 
-    if (!std::isfinite(s2_lr)) return res;
-    if (s2_lr <= 1e-24) {
+    if (!std::isfinite(long_run_var)) return res;
+    if (long_run_var <= 1e-24) {
+        // Zero long-run variance: either a flat line or a suspiciously smooth fund track record
         res.statistic = 0.0;
         res.p_value = 0.50;
         res.stationary_5pct = true;
@@ -293,7 +297,7 @@ KpssTestResult runKpssTest(const std::vector<double>& y, bool trend_stationary, 
         return res;
     }
 
-    res.statistic = s2_sum / (nd * nd * s2_lr);
+    res.statistic = s2_sum / (nd * nd * long_run_var);
     if (!std::isfinite(res.statistic)) return res;
     res.p_value = approxKpssPValue(res.statistic, trend_stationary);
     res.stationary_5pct = (res.statistic < res.crit_5pct);
@@ -380,6 +384,7 @@ double computeDurbinWatson(const std::vector<double>& residuals) noexcept {
             num += d * d;
         }
     }
+    // Zero residuals: award a spotless DW = 2.0 by default
     if (den <= 1e-24) return 2.0;
     return num / den;
 }

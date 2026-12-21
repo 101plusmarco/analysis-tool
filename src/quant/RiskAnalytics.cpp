@@ -43,6 +43,7 @@ VarCvarEstimate empiricalLossVarCvar(const std::vector<double>& sorted_losses_as
     return out;
 }
 
+// Cornish-Fisher expansion: patch Gaussian quantiles with skew and kurtosis and hope it stays monotone
 double cornishFisherZ(double p, double skew, double ex_kurt) noexcept {
     const double z = normalInvCdf(p);
     const double z2 = z * z;
@@ -244,6 +245,7 @@ PerformanceMetrics computePerformanceTearsheet(
         } else if (r < 0.0) {
             neg_abs_sum += -r;
         }
+        // Floor wealth at 1e-6 so a -100% wipeout does not break log/power math (margin calls are out of scope)
         wealth *= std::max(1e-6, 1.0 + r);
         pm.equity_curve[i] = wealth;
         if (wealth > peak) peak = wealth;
@@ -260,6 +262,7 @@ PerformanceMetrics computePerformanceTearsheet(
     pm.max_drawdown = max_dd;
     pm.ulcer_index = std::sqrt(sum_dd2 / nd);
     pm.hit_rate_pct = 100.0 * static_cast<double>(pos_cnt) / nd;
+    // Cap at 99.9 when there are zero losing periods, a state of nature mostly seen in backtests
     pm.profit_factor = (neg_abs_sum > 1e-12) ? (pos_sum / neg_abs_sum) : (pos_sum > 0.0 ? 99.9 : 0.0);
 
     // Volatility, Downside Deviation, Omega, Sharpe, Sortino, Calmar, Kelly
@@ -286,6 +289,7 @@ PerformanceMetrics computePerformanceTearsheet(
     pm.sortino = (pm.downside_deviation > 1e-12) ? (ann_excess / pm.downside_deviation) : 0.0;
     pm.calmar = (std::abs(pm.max_drawdown) > 1e-9) ? (pm.cagr / std::abs(pm.max_drawdown)) : 0.0;
     pm.omega = (omega_loss > 1e-12) ? (omega_gain / omega_loss) : (omega_gain > 0.0 ? 99.9 : 1.0);
+    // Full Kelly sizing: asymptotically optimal and psychologically unlivable
     pm.kelly_fraction = (var_r > 1e-12) ? ((mean_r - rf_per) / var_r) : 0.0;
 
     // Extract Top-5 distinct underwater drawdown episodes
@@ -418,7 +422,7 @@ TailRiskReport computeTailRiskSuite(const std::vector<double>& returns, uint64_t
     rep.historical.q95 = empiricalLossVarCvar(losses, 0.95);
     rep.historical.q99 = empiricalLossVarCvar(losses, 0.99);
 
-    // 2. Parametric Gaussian
+    // 2. Parametric Gaussian (fast, closed-form, and routinely blindsided by 10-sigma Tuesdays)
     auto paramAt = [&](double conf) {
         VarCvarEstimate e;
         e.confidence = conf;
@@ -479,7 +483,7 @@ TailRiskReport computeTailRiskSuite(const std::vector<double>& returns, uint64_t
     rep.monte_carlo.q95 = empiricalLossVarCvar(mc_losses, 0.95);
     rep.monte_carlo.q99 = empiricalLossVarCvar(mc_losses, 0.99);
 
-    // 5. Extreme Value Theory (EVT / Peaks-Over-Threshold GPD MLE)
+    // 5. Extreme Value Theory (for when the left tail declines to behave like a bell curve)
     rep.gpd_fit = fitGpdPotMle(losses);
     rep.evt_pot.method_name = "EVT (POT GPD MLE)";
     if (rep.gpd_fit.converged) {
@@ -586,7 +590,7 @@ std::vector<CrisisStressScenario> runHistoricalCrisisReplay(
                 case AssetBucket::CryptoHighBeta: shock = c.crypto; break;
                 case AssetBucket::Generic:
                     if (i < asset_ann_vols.size() && std::isfinite(asset_ann_vols[i]) && asset_ann_vols[i] > 0.01) {
-                        // Scale generic shock proportionally to realized volatility relative to 16% equity vol
+                        // Scale generic shock by realized vol relative to 16% equity vol, ceteris paribus
                         shock = std::clamp(c.generic_base * (asset_ann_vols[i] / 0.16), -0.80, 0.30);
                     }
                     break;

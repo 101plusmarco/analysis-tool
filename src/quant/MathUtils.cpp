@@ -141,7 +141,8 @@ NelderMeadResult nelderMeadMinimize(
         return res;
     }
 
-    auto safeEval = [&](const std::vector<double>& p) {
+    // Treat non-finite objective values as 1e300 so the simplex retreats from the abyss
+    auto penalizeOutOfBounds = [&](const std::vector<double>& p) {
         const double v = fn(p);
         return std::isfinite(v) ? v : 1e300;
     };
@@ -158,7 +159,7 @@ NelderMeadResult nelderMeadMinimize(
         simplex[i + 1][i] += step;
     }
     for (size_t i = 0; i < n_verts; ++i) {
-        fvals[i] = safeEval(simplex[i]);
+        fvals[i] = penalizeOutOfBounds(simplex[i]);
     }
 
     std::vector<size_t> order(n_verts);
@@ -204,7 +205,7 @@ NelderMeadResult nelderMeadMinimize(
         for (size_t j = 0; j < dim; ++j) {
             reflected[j] = centroid[j] + kAlpha * (centroid[j] - simplex[worst][j]);
         }
-        const double f_ref = safeEval(reflected);
+        const double f_ref = penalizeOutOfBounds(reflected);
 
         if (f_ref < fvals[second_worst] && f_ref >= fvals[best]) {
             simplex[worst] = reflected;
@@ -217,7 +218,7 @@ NelderMeadResult nelderMeadMinimize(
             for (size_t j = 0; j < dim; ++j) {
                 expanded[j] = centroid[j] + kGamma * (reflected[j] - centroid[j]);
             }
-            const double f_exp = safeEval(expanded);
+            const double f_exp = penalizeOutOfBounds(expanded);
             if (f_exp < f_ref) {
                 simplex[worst] = expanded;
                 fvals[worst] = f_exp;
@@ -234,7 +235,7 @@ NelderMeadResult nelderMeadMinimize(
             const double target = outside ? reflected[j] : simplex[worst][j];
             contracted[j] = centroid[j] + kRho * (target - centroid[j]);
         }
-        const double f_con = safeEval(contracted);
+        const double f_con = penalizeOutOfBounds(contracted);
         if (f_con < (outside ? f_ref : fvals[worst])) {
             simplex[worst] = contracted;
             fvals[worst] = f_con;
@@ -247,7 +248,7 @@ NelderMeadResult nelderMeadMinimize(
             for (size_t j = 0; j < dim; ++j) {
                 simplex[idx][j] = simplex[best][j] + kSigma * (simplex[idx][j] - simplex[best][j]);
             }
-            fvals[idx] = safeEval(simplex[idx]);
+            fvals[idx] = penalizeOutOfBounds(simplex[idx]);
         }
     }
 
@@ -396,7 +397,7 @@ LbfgsbResult lbfgsbMinimize(
         double f_next = fx;
         bool accepted = runLineSearch(p, x_next, f_next);
         if (!accepted && !s_hist.empty()) {
-            // Reset quasi-Newton history and retry with steepest projected descent
+            // Quasi-Newton memory went stale; forget prior guidance like a revised dot plot and retry steepest descent
             s_hist.clear();
             y_hist.clear();
             rho_hist.clear();
@@ -546,7 +547,7 @@ NewtonResult dampedNewtonMinimize(
             }
         }
 
-        // Levenberg-Marquardt modified Cholesky damping until strictly positive definite
+        // Levenberg-Marquardt damping until the Hessian stops pretending to be concave
         Eigen::VectorXd pf = -gf;
         double damp = 0.0;
         const double diag_scale = std::max(1.0, Hf.diagonal().cwiseAbs().maxCoeff());
@@ -626,7 +627,7 @@ OlsResult solveOls(const Eigen::MatrixXd& X, const Eigen::VectorXd& y) {
 
     Eigen::ColPivHouseholderQR<Eigen::MatrixXd> qr(X);
     if (qr.rank() < k) {
-        // Fallback to SVD pseudoinverse for near-collinear regressors
+        // Collinear regressors: fall back to SVD pseudoinverse and let identification sort itself out
         Eigen::JacobiSVD<Eigen::MatrixXd> svd(X, Eigen::ComputeThinU | Eigen::ComputeThinV);
         out.beta = svd.solve(y);
     } else {

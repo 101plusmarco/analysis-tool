@@ -83,4 +83,34 @@ const char* resampleFreqLabel(ResampleFrequency f) noexcept;
 const char* resampleAggLabel(ResampleAggregation a) noexcept;
 const char* seriesTransformLabel(SeriesTransform t) noexcept;
 
+// Panel & relational data operations (Stata collapse / L.x / D.x / reshape)
+enum class CollapseStat {
+    Mean = 0,
+    Sum,
+    Median,
+    Min,
+    Max,
+    Count
+};
+
+DataTable collapseGroupBy(const DataTable& input,
+                          const std::string& group_col_name,
+                          CollapseStat stat,
+                          std::string& error_out);
+
+DataTable addPanelLagOrDiff(const DataTable& input,
+                            const std::string& entity_col_name,
+                            const std::string& time_col_name,
+                            const std::string& value_col_name,
+                            int lag_k,
+                            bool compute_diff,
+                            std::string& error_out);
+
+DataTable reshapeWideToLong(const DataTable& input,
+                            const std::string& id_col_name,
+                            const std::vector<std::string>& value_col_names,
+                            const std::string& variable_col_name,
+                            const std::string& value_out_name,
+                            std::string& error_out);
+
 } // namespace fiskal::data

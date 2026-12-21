@@ -11,7 +11,8 @@ enum class SampleDatasetId {
     MultiAssetBasket,
     CorporateFinancials,
     SaasRevenueSeasonality,
-    SovereignYieldMacro
+    SovereignYieldMacro,
+    PanelEconometricsLab
 };
 
 struct SampleDatasetInfo {

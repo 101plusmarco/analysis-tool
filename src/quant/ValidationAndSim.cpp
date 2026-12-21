@@ -193,6 +193,7 @@ DieboldMarianoResult computeDieboldMariano(const std::vector<double>& errors_mod
 
     if (!std::isfinite(lrv)) return res;
     if (lrv <= 1e-24) {
+        // Identical loss streams (zero HAC variance); call it a statistical draw
         res.statistic = 0.0;
         res.p_value = 1.0;
         res.significantly_different_5pct = false;
@@ -351,7 +352,7 @@ LeaderboardReport runWalkForwardLeaderboard(
                 accums[m].name = fc.model_name;
                 for (int h = 0; h < cv_h; ++h) {
                     const double actual = y[fs.origin + static_cast<size_t>(h)];
-                    // Cumulative origin anchor avoids leaking unseen future actuals y[origin + h - 1]
+                    // Cumulative origin anchor avoids leaking unseen future actuals (no free accuracy from look-ahead)
                     const double origin_val = y[fs.origin - 1];
                     const double pred = fc.point_forecast[static_cast<size_t>(h)];
                     accums[m].y_true.push_back(actual);
@@ -477,7 +478,7 @@ LeaderboardReport runWalkForwardLeaderboard(
     std::sort(report.entries.begin(), report.entries.end(),
               [](const ModelLeaderboardEntry& a, const ModelLeaderboardEntry& b) { return a.rmse < b.rmse; });
 
-    // 3. Build Ensemble Stack from top 3 base models (inverse squared RMSE weights summing to 1)
+    // 3. Build Ensemble Stack from top 3 base models (reward OOS survival via inverse squared RMSE)
     const size_t top_k = std::min<size_t>(3, report.entries.size());
     std::vector<double> raw_w(top_k, 0.0);
     double w_sum = 0.0;
@@ -651,7 +652,7 @@ MonteCarloResult runMonteCarloSimulation(
     const double vol_mult = std::clamp(cfg.vol_multiplier, 0.25, 4.0);
     const double eff_sigma = sigma_per * vol_mult;
 
-    // Calibrate Merton Jump parameters from |r - mu| > 2.5*sigma tail observations
+    // Calibrate Merton jumps from > 2.5 sigma surprises, the events models routinely label "once in a century"
     double jump_lambda = 0.02;
     double jump_mu = -0.02 * vol_mult * add_scale;
     double jump_sigma = std::max(eff_sigma * 2.0, 0.01 * add_scale);
@@ -764,6 +765,7 @@ MonteCarloResult runMonteCarloSimulation(
                 }
 
                 if (all_pos) {
+                    // Cap single-step log return at +/-200% so paths stay inside IEEE 754 reality
                     cur *= std::exp(std::clamp(step_inc, -2.0, 2.0));
                 } else {
                     cur += step_inc;

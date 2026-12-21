@@ -5,11 +5,14 @@
 #include "data/Exporters.h"
 #include "data/GoogleSheetsFetcher.h"
 #include "data/Parsers.h"
+#include "data/StataDta.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <unordered_map>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,6 +33,7 @@ const char* workspaceTabLabel(WorkspaceTab tab) noexcept {
         case WorkspaceTab::CorporateDcf:     return "Corporate & DCF";
         case WorkspaceTab::DerivativesRates: return "Derivatives & Rates";
         case WorkspaceTab::SignalsBacktest:  return "Signals & Backtest";
+        case WorkspaceTab::Econometrics:     return "Econometrics Lab";
     }
     return "Data & ETL";
 }
@@ -242,6 +246,7 @@ void AppState::rebuildWorkingTableAsync() {
             if (gen != pipeline_generation || job.isCancelled() || !job.error.empty()) return;
             working_snapshot = out->table_ptr;
             working_table = *out->table_ptr;
+            ++working_table_gen;
             health_report = std::move(out->health);
             fitted_boxcox_lambda = out->fitted_lambda;
             raw_col_missing_counts.clear();
@@ -279,6 +284,8 @@ void AppState::rebuildWorkingTableAsync() {
                 syncDerivativesFromWorkbook();
             } else if (active_tab == WorkspaceTab::SignalsBacktest) {
                 runSignalsAndBacktestAsync();
+            } else if (active_tab == WorkspaceTab::Econometrics) {
+                syncEconometricsFromWorkbook();
             }
         });
 }
@@ -1374,6 +1381,856 @@ void AppState::runSignalsAndBacktestAsync() {
         });
 }
 
+namespace {
+
+int findColCi(const data::DataTable& t, const std::string& name) {
+    int idx = t.findColumnIndex(name);
+    if (idx >= 0) return idx;
+    const std::string low = data::toLowerAscii(name);
+    for (size_t i = 0; i < t.columns.size(); ++i) {
+        if (data::toLowerAscii(t.columns[i].name) == low) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+std::vector<int> encodeColToIds(const data::Column& col, size_t n_rows) {
+    std::vector<int> ids(n_rows, -1);
+    std::unordered_map<std::string, int> lut;
+    int next_id = 0;
+    for (size_t r = 0; r < n_rows; ++r) {
+        const std::string key = data::trimWhitespace(col.displayValue(r));
+        if (key.empty() || key == "NaN") continue;
+        auto it = lut.find(key);
+        if (it == lut.end()) {
+            lut[key] = next_id;
+            ids[r] = next_id++;
+        } else {
+            ids[r] = it->second;
+        }
+    }
+    return ids;
+}
+
+std::string firstExistingCol(const data::DataTable& t, const std::vector<std::string>& candidates) {
+    for (const auto& c : candidates) {
+        const int idx = findColCi(t, c);
+        if (idx >= 0) return t.columns[static_cast<size_t>(idx)].name;
+    }
+    return {};
+}
+
+} // namespace
+
+void AppState::syncEconometricsFromWorkbook() {
+    const auto& tbl = working_table;
+    if (tbl.empty()) return;
+
+    const auto num_cols = tbl.findNumericColumnIndices();
+    if (num_cols.empty()) return;
+
+    // Build full column schema signature so we only sanitize when dataset/schema truly changes
+    std::vector<std::string> cur_schema;
+    cur_schema.reserve(tbl.columns.size());
+    for (const auto& c : tbl.columns) {
+        cur_schema.push_back(c.name + ":" + std::to_string(static_cast<int>(c.type)));
+    }
+    const bool schema_changed = (econ.synced_working_gen == 0) || (cur_schema != econ.synced_schema_cols);
+    econ.synced_working_gen = working_table_gen;
+    if (!schema_changed) {
+        return;
+    }
+    econ.synced_schema_cols = std::move(cur_schema);
+
+    auto colExists = [&](const std::string& name) {
+        return !name.empty() && findColCi(tbl, name) >= 0;
+    };
+    auto numericColExists = [&](const std::string& name) {
+        if (name.empty()) return false;
+        const int idx = findColCi(tbl, name);
+        return idx >= 0 && tbl.columns[static_cast<size_t>(idx)].type == data::ColumnType::Numeric;
+    };
+
+    if (!colExists(econ.dep_col)) {
+        econ.dep_col = firstExistingCol(tbl, {"ROA", "Revenue", "SP500", "Yield_10Y"});
+        if (econ.dep_col.empty()) {
+            const int ti = activeSeriesColumnIndex();
+            econ.dep_col = (ti >= 0) ? tbl.columns[static_cast<size_t>(ti)].name
+                                     : tbl.columns[static_cast<size_t>(num_cols.front())].name;
+        }
+    }
+
+    // Filter stale regressors
+    std::vector<std::string> kept_regs;
+    for (const auto& r : econ.regressor_cols) {
+        if (colExists(r) && r != econ.dep_col) kept_regs.push_back(r);
+    }
+    if (kept_regs.empty()) {
+        for (const char* pref : {"RD_Intensity", "Leverage", "Log_Assets"}) {
+            const int idx = findColCi(tbl, pref);
+            if (idx >= 0 && tbl.columns[static_cast<size_t>(idx)].name != econ.dep_col) {
+                kept_regs.push_back(tbl.columns[static_cast<size_t>(idx)].name);
+            }
+        }
+        if (kept_regs.empty()) {
+            for (int ci : num_cols) {
+                const std::string& nm = tbl.columns[static_cast<size_t>(ci)].name;
+                if (nm != econ.dep_col) {
+                    kept_regs.push_back(nm);
+                    if (kept_regs.size() >= 3) break;
+                }
+            }
+        }
+    }
+    econ.regressor_cols = std::move(kept_regs);
+
+    if (!colExists(econ.entity_col)) {
+        econ.entity_col = firstExistingCol(tbl, {"Firm", "Entity", "ID", "Ticker", "Company"});
+        if (econ.entity_col.empty()) {
+            for (const auto& c : tbl.columns) {
+                if (c.type == data::ColumnType::Text) {
+                    econ.entity_col = c.name;
+                    break;
+                }
+            }
+        }
+    }
+    if (!colExists(econ.time_col)) {
+        econ.time_col = firstExistingCol(tbl, {"Year", "Quarter", "Date", "Period", "Time"});
+        if (econ.time_col.empty()) {
+            const int di = tbl.findDateColumnIndex();
+            if (di >= 0) econ.time_col = tbl.columns[static_cast<size_t>(di)].name;
+        }
+    }
+    if (!colExists(econ.endog_col)) {
+        econ.endog_col = firstExistingCol(tbl, {"RD_Intensity"});
+        if (econ.endog_col.empty() && !econ.regressor_cols.empty()) econ.endog_col = econ.regressor_cols.front();
+    }
+    if (!colExists(econ.instr_col)) {
+        econ.instr_col = firstExistingCol(tbl, {"Tax_Credit_IV"});
+        if (econ.instr_col.empty() && econ.regressor_cols.size() >= 2) econ.instr_col = econ.regressor_cols.back();
+    }
+    if (!colExists(econ.did_treated_col)) {
+        econ.did_treated_col = firstExistingCol(tbl, {"Treated", "Treatment", "Treat"});
+    }
+    if (!colExists(econ.did_post_col)) {
+        econ.did_post_col = firstExistingCol(tbl, {"Post", "After"});
+    }
+    if (!colExists(econ.did_reltime_col)) {
+        econ.did_reltime_col = firstExistingCol(tbl, {"Rel_Time", "Event_Time", "RelTime"});
+    }
+    if (!colExists(econ.rdd_running_col)) {
+        econ.rdd_running_col = firstExistingCol(tbl, {"Grant_Score", "Score", "Running"});
+        if (econ.rdd_running_col.empty() && !econ.regressor_cols.empty()) econ.rdd_running_col = econ.regressor_cols.front();
+    }
+    if (!colExists(econ.surv_duration_col)) {
+        econ.surv_duration_col = firstExistingCol(tbl, {"Survival_M", "Duration", "Time"});
+    }
+    if (!colExists(econ.surv_event_col)) {
+        econ.surv_event_col = firstExistingCol(tbl, {"Exit_Event", "Default_Flag", "Event"});
+    }
+
+    // Macro system default variables: keep only valid numeric columns in active table,
+    // and default to up to the first 4 numeric columns when switching to a new dataset/schema.
+    std::vector<std::string> kept_macro;
+    for (const auto& m : econ.macro_cols) {
+        if (numericColExists(m) &&
+            std::find(kept_macro.begin(), kept_macro.end(), m) == kept_macro.end()) {
+            kept_macro.push_back(m);
+        }
+    }
+    if (kept_macro.size() < 2) {
+        kept_macro.clear();
+        for (int ci : num_cols) {
+            const std::string& nm = tbl.columns[static_cast<size_t>(ci)].name;
+            const std::string low = data::toLowerAscii(nm);
+            if (low == "year" || low == "treated" || low == "post" || low == "rel_time" ||
+                low == "default_flag" || low == "exit_event") continue;
+            kept_macro.push_back(nm);
+            if (kept_macro.size() >= 4) break;
+        }
+        if (kept_macro.size() < 2) {
+            kept_macro.clear();
+            for (size_t i = 0; i < std::min<size_t>(4, num_cols.size()); ++i) {
+                kept_macro.push_back(tbl.columns[static_cast<size_t>(num_cols[i])].name);
+            }
+        }
+    }
+    econ.macro_cols = std::move(kept_macro);
+    const int k_macro = static_cast<int>(econ.macro_cols.size());
+    if (k_macro >= 2) {
+        econ.irf_shock_idx = std::clamp(econ.irf_shock_idx, 0, k_macro - 1);
+        econ.irf_response_idx = std::clamp(econ.irf_response_idx, 0, k_macro - 1);
+        if (econ.irf_response_idx == econ.irf_shock_idx) econ.irf_response_idx = (econ.irf_shock_idx + 1) % k_macro;
+        econ.lp_shock_idx = std::clamp(econ.lp_shock_idx, 0, k_macro - 1);
+        econ.lp_response_idx = std::clamp(econ.lp_response_idx, 0, k_macro - 1);
+        if (econ.lp_response_idx == econ.lp_shock_idx) econ.lp_response_idx = (econ.lp_shock_idx + 1) % k_macro;
+    }
+    if (!numericColExists(econ.dcc_col_a)) {
+        econ.dcc_col_a = !econ.macro_cols.empty()
+                             ? econ.macro_cols[0]
+                             : tbl.columns[static_cast<size_t>(num_cols[0])].name;
+    }
+    if (!numericColExists(econ.dcc_col_b) || econ.dcc_col_b == econ.dcc_col_a) {
+        econ.dcc_col_b.clear();
+        for (const auto& mc : econ.macro_cols) {
+            if (mc != econ.dcc_col_a) {
+                econ.dcc_col_b = mc;
+                break;
+            }
+        }
+        if (econ.dcc_col_b.empty()) {
+            for (int ci : num_cols) {
+                const std::string& nm = tbl.columns[static_cast<size_t>(ci)].name;
+                if (nm != econ.dcc_col_a) {
+                    econ.dcc_col_b = nm;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (econ.console_output.empty()) {
+        econ.console_output =
+            "Fiskal's Analysis Tool - Econometrics Command Console\n"
+            "Type 'help' for commands (reg, xtreg, ivregress, logit, poisson, qreg, tobit, did, rdd, cox, var, johansen, lp, dcc, eststo, esttab).\n\n";
+    }
+    if (econ.script_editor[0] == '\0') {
+        const char* default_script =
+            "# Fiskal's Analysis Tool - Reproducible Econometrics Script (.fk)\n"
+            "describe\n"
+            "reg ROA RD_Intensity Leverage Log_Assets, vce(hc1)\n"
+            "eststo Pooled_OLS\n"
+            "xtreg ROA RD_Intensity Leverage Log_Assets, fe entity(Firm) time(Year)\n"
+            "eststo TwoWay_FE\n"
+            "ivregress ROA (RD_Intensity = Tax_Credit_IV) Leverage Log_Assets, vce(hc1)\n"
+            "eststo IV_2SLS\n"
+            "esttab ascii\n";
+        std::snprintf(econ.script_editor, sizeof(econ.script_editor), "%s", default_script);
+    }
+}
+
+void AppState::runEconometricsModelAsync() {
+    if (working_table.empty()) return;
+    const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
+    const int model_kind = econ.model_kind;
+    const quant::VceType vce = econ.vce_type;
+    const bool do_wild = econ.run_wild_boot;
+    const int wild_reps = econ.wild_boot_reps;
+    const std::string dep_col = econ.dep_col;
+    const std::vector<std::string> reg_cols = econ.regressor_cols;
+    const std::string ent_col = econ.entity_col;
+    const std::string time_col = econ.time_col;
+    const std::string c2_col = econ.cluster2_col;
+    const std::string endog_col = econ.endog_col;
+    const std::string instr_col = econ.instr_col;
+    const double q_tau = econ.quantile_tau;
+    const double tobit_ll = econ.tobit_lower;
+    const uint64_t job_gen = ++econ_job_gen;
+
+    struct ModelOut {
+        quant::RegressionSpecResult spec;
+        quant::WildBootstrapResult wild;
+        std::string recorded_cmd;
+    };
+    auto out = std::make_shared<ModelOut>();
+
+    worker.submit(
+        "Running Econometric Specification...",
+        [snap, model_kind, vce, do_wild, wild_reps, dep_col, reg_cols, ent_col, time_col,
+         c2_col, endog_col, instr_col, q_tau, tobit_ll, out](quant::JobHandle& job) {
+            job.setProgress(0.15f);
+            const int dep_idx = findColCi(*snap, dep_col);
+            if (dep_idx < 0) {
+                out->spec.error = "Select a valid numeric dependent variable.";
+                return;
+            }
+            std::vector<int> x_idx;
+            std::vector<std::string> x_names;
+            for (const auto& rn : reg_cols) {
+                int idx = findColCi(*snap, rn);
+                if (idx >= 0 && idx != dep_idx && snap->columns[static_cast<size_t>(idx)].type == data::ColumnType::Numeric) {
+                    x_idx.push_back(idx);
+                    x_names.push_back(snap->columns[static_cast<size_t>(idx)].name);
+                }
+            }
+            if (x_idx.empty() && model_kind != 4 && model_kind != 5) {
+                out->spec.error = "Select at least one numeric regressor.";
+                return;
+            }
+
+            const size_t nrows = snap->rowCount();
+            std::vector<int> raw_ent, raw_time, raw_c2;
+            const int ent_i = findColCi(*snap, ent_col);
+            const int time_i = findColCi(*snap, time_col);
+            const int c2_i = findColCi(*snap, c2_col);
+            if (ent_i >= 0) raw_ent = encodeColToIds(snap->columns[static_cast<size_t>(ent_i)], nrows);
+            if (time_i >= 0) raw_time = encodeColToIds(snap->columns[static_cast<size_t>(time_i)], nrows);
+            if (c2_i >= 0) raw_c2 = encodeColToIds(snap->columns[static_cast<size_t>(c2_i)], nrows);
+
+            // IV models handle endog/instr separately
+            if (model_kind == 4 || model_kind == 5) {
+                const int en_i = findColCi(*snap, endog_col);
+                const int z_i = findColCi(*snap, instr_col);
+                if (en_i < 0 || z_i < 0) {
+                    out->spec.error = "IV/2SLS requires valid Endogenous and Instrument numeric columns.";
+                    return;
+                }
+                std::vector<int> ex_idx;
+                std::vector<std::string> ex_names;
+                for (size_t j = 0; j < x_idx.size(); ++j) {
+                    if (x_idx[j] != en_i && x_idx[j] != z_i) {
+                        ex_idx.push_back(x_idx[j]);
+                        ex_names.push_back(x_names[j]);
+                    }
+                }
+                std::vector<size_t> valid;
+                for (size_t r = 0; r < nrows; ++r) {
+                    bool ok = std::isfinite(snap->columns[static_cast<size_t>(dep_idx)].numeric_values[r]) &&
+                              std::isfinite(snap->columns[static_cast<size_t>(en_i)].numeric_values[r]) &&
+                              std::isfinite(snap->columns[static_cast<size_t>(z_i)].numeric_values[r]);
+                    for (int xi : ex_idx) {
+                        if (!std::isfinite(snap->columns[static_cast<size_t>(xi)].numeric_values[r])) { ok = false; break; }
+                    }
+                    if (ok) valid.push_back(r);
+                }
+                const Eigen::Index m = static_cast<Eigen::Index>(valid.size());
+                if (m < 10) { out->spec.error = "Insufficient complete rows for IV estimation."; return; }
+                Eigen::VectorXd y(m);
+                Eigen::MatrixXd Xend(m, 1), Zexcl(m, 1), Xex(m, static_cast<Eigen::Index>(ex_idx.size()));
+                std::vector<int> cl;
+                for (Eigen::Index i = 0; i < m; ++i) {
+                    const size_t r = valid[static_cast<size_t>(i)];
+                    y[i] = snap->columns[static_cast<size_t>(dep_idx)].numeric_values[r];
+                    Xend(i, 0) = snap->columns[static_cast<size_t>(en_i)].numeric_values[r];
+                    Zexcl(i, 0) = snap->columns[static_cast<size_t>(z_i)].numeric_values[r];
+                    for (size_t j = 0; j < ex_idx.size(); ++j) {
+                        Xex(i, static_cast<Eigen::Index>(j)) = snap->columns[static_cast<size_t>(ex_idx[j])].numeric_values[r];
+                    }
+                    if (!raw_ent.empty()) cl.push_back(raw_ent[r]);
+                }
+                job.setProgress(0.55f);
+                out->spec = quant::fitIv2Sls(y, Xend, Xex, Zexcl, snap->columns[static_cast<size_t>(dep_idx)].name,
+                                             {snap->columns[static_cast<size_t>(en_i)].name}, ex_names,
+                                             vce, model_kind == 5, cl);
+                out->recorded_cmd = "ivregress " + dep_col + " (" + endog_col + " = " + instr_col + ")";
+                for (const auto& exn : ex_names) out->recorded_cmd += " " + exn;
+                if (model_kind == 5) out->recorded_cmd += ", gmm";
+                job.setProgress(0.95f);
+                return;
+            }
+
+            // Collect aligned complete rows
+            std::vector<size_t> valid;
+            for (size_t r = 0; r < nrows; ++r) {
+                if (!std::isfinite(snap->columns[static_cast<size_t>(dep_idx)].numeric_values[r])) continue;
+                bool ok = true;
+                for (int xi : x_idx) {
+                    if (!std::isfinite(snap->columns[static_cast<size_t>(xi)].numeric_values[r])) { ok = false; break; }
+                }
+                if (!ok) continue;
+                if ((model_kind == 1 || model_kind == 2 || model_kind == 3) && (raw_ent.empty() || raw_ent[r] < 0)) continue;
+                if (model_kind == 2 && (raw_time.empty() || raw_time[r] < 0)) continue;
+                valid.push_back(r);
+            }
+
+            const Eigen::Index m = static_cast<Eigen::Index>(valid.size());
+            const Eigen::Index k = static_cast<Eigen::Index>(x_idx.size());
+            if (m < k + 4) {
+                out->spec.error = "Insufficient finite observations (" + std::to_string(m) + ").";
+                return;
+            }
+
+            Eigen::VectorXd y(m);
+            Eigen::MatrixXd X(m, k);
+            std::vector<int> ent, tm, cl2;
+            for (Eigen::Index i = 0; i < m; ++i) {
+                const size_t r = valid[static_cast<size_t>(i)];
+                y[i] = snap->columns[static_cast<size_t>(dep_idx)].numeric_values[r];
+                for (Eigen::Index j = 0; j < k; ++j) {
+                    X(i, j) = snap->columns[static_cast<size_t>(x_idx[static_cast<size_t>(j)])].numeric_values[r];
+                }
+                if (!raw_ent.empty()) ent.push_back(raw_ent[r]);
+                if (!raw_time.empty()) tm.push_back(raw_time[r]);
+                if (!raw_c2.empty()) cl2.push_back(raw_c2[r]);
+            }
+
+            std::string reg_list;
+            for (const auto& xn : x_names) reg_list += " " + xn;
+            const std::string dep_nm = snap->columns[static_cast<size_t>(dep_idx)].name;
+
+            job.setProgress(0.40f);
+            if (model_kind == 0) {
+                const auto& c1 = (vce == quant::VceType::DriscollKraay) ? tm : ent;
+                const auto& c2 = (!cl2.empty()) ? cl2 : tm;
+                out->spec = quant::fitRobustOls(y, X, dep_nm, x_names, vce, c1, c2);
+                out->recorded_cmd = "reg " + dep_nm + reg_list;
+                if (do_wild && !ent.empty()) {
+                    Eigen::MatrixXd Xc(m, k + 1);
+                    Xc.col(0).setOnes();
+                    Xc.rightCols(k) = X;
+                    out->wild = quant::runWildClusterBootstrap(Xc, y, ent, 1, wild_reps);
+                    out->wild.coef_name = x_names.front();
+                }
+            } else if (model_kind == 1) {
+                out->spec = quant::fitPanelFixedEffects(y, X, dep_nm, x_names, ent, {}, vce);
+                out->recorded_cmd = "xtreg " + dep_nm + reg_list + ", fe entity(" + ent_col + ")";
+            } else if (model_kind == 2) {
+                out->spec = quant::fitPanelFixedEffects(y, X, dep_nm, x_names, ent, tm, vce);
+                out->recorded_cmd = "xtreg " + dep_nm + reg_list + ", fe entity(" + ent_col + ") time(" + time_col + ")";
+            } else if (model_kind == 3) {
+                out->spec = quant::fitPanelRandomEffects(y, X, dep_nm, x_names, ent);
+                out->recorded_cmd = "xtreg " + dep_nm + reg_list + ", re entity(" + ent_col + ")";
+            } else if (model_kind == 6 || model_kind == 7) {
+                std::vector<int> y01(static_cast<size_t>(m), 0);
+                for (Eigen::Index i = 0; i < m; ++i) y01[static_cast<size_t>(i)] = (y[i] > 0.5) ? 1 : 0;
+                out->spec = quant::fitBinaryChoice(y01, X, dep_nm, x_names, model_kind == 7);
+                out->recorded_cmd = std::string(model_kind == 7 ? "probit " : "logit ") + dep_nm + reg_list;
+            } else if (model_kind == 8 || model_kind == 9) {
+                std::vector<double> yc(static_cast<size_t>(m));
+                for (Eigen::Index i = 0; i < m; ++i) yc[static_cast<size_t>(i)] = y[i];
+                out->spec = quant::fitCountModel(yc, X, dep_nm, x_names, model_kind == 9);
+                out->recorded_cmd = std::string(model_kind == 9 ? "negbin " : "poisson ") + dep_nm + reg_list;
+            } else if (model_kind == 10) {
+                out->spec = quant::fitQuantileRegression(y, X, dep_nm, x_names, q_tau);
+                out->recorded_cmd = "qreg " + dep_nm + reg_list + ", q(" + std::to_string(q_tau) + ")";
+            } else {
+                out->spec = quant::fitTobit(y, X, dep_nm, x_names, tobit_ll);
+                out->recorded_cmd = "tobit " + dep_nm + reg_list + ", ll(" + std::to_string(tobit_ll) + ")";
+            }
+            job.setProgress(0.98f);
+        },
+        [this, job_gen, out](const quant::JobHandle& job) {
+            if (job_gen != econ_job_gen || job.isCancelled()) return;
+            if (!job.error.empty()) {
+                setToast("Econometrics error: " + job.error, true, 6.0f);
+                return;
+            }
+            if (!out->spec.ok) {
+                setToast(out->spec.error.empty() ? "Estimation failed." : out->spec.error, true, 6.0f);
+                return;
+            }
+            econ.session.last_spec = std::move(out->spec);
+            econ.session.has_last_spec = true;
+            econ.wild_boot = std::move(out->wild);
+            if (!out->recorded_cmd.empty()) {
+                econ.session.script_history.push_back(out->recorded_cmd);
+                econ.console_output += "> " + out->recorded_cmd + "\n" +
+                                       quant::formatRegressionSpecSummary(econ.session.last_spec) + "\n";
+            }
+            notifyPlotsDataChanged();
+        });
+}
+
+void AppState::runEconometricsCausalAsync() {
+    if (working_table.empty()) return;
+    const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
+    const std::string dep_col = econ.dep_col;
+    const std::string treat_col = econ.did_treated_col;
+    const std::string post_col = econ.did_post_col;
+    const std::string rel_col = econ.did_reltime_col;
+    const std::string ent_col = econ.entity_col;
+    const std::string time_col = econ.time_col;
+    const std::string run_col = econ.rdd_running_col;
+    const double cutoff = econ.rdd_cutoff;
+    const double bw = econ.rdd_bandwidth;
+    const std::vector<std::string> reg_cols = econ.regressor_cols;
+    const uint64_t job_gen = ++econ_job_gen;
+
+    struct CausalOut {
+        quant::DidEventStudyResult did;
+        quant::SharpRddResult rdd;
+        quant::PropensityScoreResult psm;
+    };
+    auto out = std::make_shared<CausalOut>();
+
+    worker.submit(
+        "Running Causal Inference Suite (DiD / Event Study / RDD / PSM)...",
+        [snap, dep_col, treat_col, post_col, rel_col, ent_col, time_col, run_col, cutoff, bw, reg_cols, out](quant::JobHandle& job) {
+            const size_t nrows = snap->rowCount();
+            const int dep_i = findColCi(*snap, dep_col);
+            if (dep_i < 0) return;
+
+            const int tr_i = findColCi(*snap, treat_col);
+            const int po_i = findColCi(*snap, post_col);
+            const int rl_i = findColCi(*snap, rel_col);
+            const int ent_i = findColCi(*snap, ent_col);
+            const int tm_i = findColCi(*snap, time_col);
+            const int rn_i = findColCi(*snap, run_col);
+
+            std::vector<int> ctrl_i;
+            std::vector<std::string> ctrl_n;
+            for (const auto& c : reg_cols) {
+                int idx = findColCi(*snap, c);
+                if (idx >= 0 && idx != dep_i && idx != tr_i && idx != po_i && idx != rl_i &&
+                    snap->columns[static_cast<size_t>(idx)].type == data::ColumnType::Numeric) {
+                    ctrl_i.push_back(idx);
+                    ctrl_n.push_back(snap->columns[static_cast<size_t>(idx)].name);
+                }
+            }
+
+            // 1. DiD + Event Study
+            job.setProgress(0.20f);
+            if (tr_i >= 0 && po_i >= 0) {
+                std::vector<int> raw_ent = (ent_i >= 0) ? encodeColToIds(snap->columns[static_cast<size_t>(ent_i)], nrows) : std::vector<int>{};
+                std::vector<int> raw_tm = (tm_i >= 0) ? encodeColToIds(snap->columns[static_cast<size_t>(tm_i)], nrows) : std::vector<int>{};
+                std::vector<size_t> valid;
+                for (size_t r = 0; r < nrows; ++r) {
+                    bool ok = std::isfinite(snap->columns[static_cast<size_t>(dep_i)].numeric_values[r]) &&
+                              std::isfinite(snap->columns[static_cast<size_t>(tr_i)].numeric_values[r]) &&
+                              std::isfinite(snap->columns[static_cast<size_t>(po_i)].numeric_values[r]);
+                    if (rl_i >= 0 && !std::isfinite(snap->columns[static_cast<size_t>(rl_i)].numeric_values[r])) ok = false;
+                    for (int ci : ctrl_i) {
+                        if (!std::isfinite(snap->columns[static_cast<size_t>(ci)].numeric_values[r])) { ok = false; break; }
+                    }
+                    if (ok) valid.push_back(r);
+                }
+                const Eigen::Index m = static_cast<Eigen::Index>(valid.size());
+                if (m >= 12) {
+                    Eigen::VectorXd y(m);
+                    Eigen::MatrixXd C(m, static_cast<Eigen::Index>(ctrl_i.size()));
+                    std::vector<int> tr(static_cast<size_t>(m)), po(static_cast<size_t>(m)), ent, tm, rel;
+                    for (Eigen::Index i = 0; i < m; ++i) {
+                        const size_t r = valid[static_cast<size_t>(i)];
+                        y[i] = snap->columns[static_cast<size_t>(dep_i)].numeric_values[r];
+                        tr[static_cast<size_t>(i)] = (snap->columns[static_cast<size_t>(tr_i)].numeric_values[r] > 0.5) ? 1 : 0;
+                        po[static_cast<size_t>(i)] = (snap->columns[static_cast<size_t>(po_i)].numeric_values[r] > 0.5) ? 1 : 0;
+                        for (size_t j = 0; j < ctrl_i.size(); ++j) {
+                            C(i, static_cast<Eigen::Index>(j)) = snap->columns[static_cast<size_t>(ctrl_i[j])].numeric_values[r];
+                        }
+                        if (!raw_ent.empty()) ent.push_back(raw_ent[r]);
+                        if (!raw_tm.empty()) tm.push_back(raw_tm[r]);
+                        if (rl_i >= 0) rel.push_back(static_cast<int>(std::llround(snap->columns[static_cast<size_t>(rl_i)].numeric_values[r])));
+                    }
+                    out->did = quant::fitDifferenceInDifferences(y, tr, po, C, dep_col, ctrl_n, ent, tm, rel);
+
+                    // 3. PSM & IPW using same treated indicator + covariates
+                    if (!ctrl_i.empty()) {
+                        std::vector<double> yv(static_cast<size_t>(m));
+                        for (Eigen::Index i = 0; i < m; ++i) yv[static_cast<size_t>(i)] = y[i];
+                        out->psm = quant::fitPropensityScoreIpw(yv, tr, C, ctrl_n);
+                    }
+                }
+            }
+
+            // 2. Sharp RDD
+            job.setProgress(0.65f);
+            if (rn_i >= 0) {
+                std::vector<double> yv, xv;
+                for (size_t r = 0; r < nrows; ++r) {
+                    const double yval = snap->columns[static_cast<size_t>(dep_i)].numeric_values[r];
+                    const double xval = snap->columns[static_cast<size_t>(rn_i)].numeric_values[r];
+                    if (std::isfinite(yval) && std::isfinite(xval)) {
+                        yv.push_back(yval);
+                        xv.push_back(xval);
+                    }
+                }
+                if (yv.size() >= 20) {
+                    out->rdd = quant::fitSharpRdd(yv, xv, cutoff, bw);
+                }
+            }
+            job.setProgress(0.98f);
+        },
+        [this, job_gen, out](const quant::JobHandle& job) {
+            if (job_gen != econ_job_gen || job.isCancelled() || !job.error.empty()) return;
+            econ.session.last_did = std::move(out->did);
+            econ.session.last_rdd = std::move(out->rdd);
+            econ.session.last_psm = std::move(out->psm);
+            notifyPlotsDataChanged();
+        });
+}
+
+void AppState::runEconometricsMacroAsync() {
+    if (working_table.empty() || econ.macro_cols.size() < 2) {
+        setToast("Select at least 2 numeric series for Macro Econometrics.", true);
+        return;
+    }
+    const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
+    const auto cols = econ.macro_cols;
+    const int lags = econ.var_lags;
+    const int horizon = econ.var_horizon;
+    const int boot_reps = econ.var_boot_reps;
+    const int lp_s = std::clamp(econ.lp_shock_idx, 0, static_cast<int>(cols.size()) - 1);
+    const int lp_r = std::clamp(econ.lp_response_idx, 0, static_cast<int>(cols.size()) - 1);
+    const bool lp_one_sd = econ.lp_one_sd_shock;
+    const std::string dcc_col_a = econ.dcc_col_a;
+    const std::string dcc_col_b = econ.dcc_col_b;
+    const uint64_t job_gen = ++econ_job_gen;
+
+    struct MacroOut {
+        quant::VarResult var_res;
+        quant::JohansenResult joh_res;
+        quant::LocalProjectionResult lp_res;
+        quant::DccGarchResult dcc_res;
+    };
+    auto out = std::make_shared<MacroOut>();
+
+    worker.submit(
+        "Running Macro Econometrics (VAR / IRF / Johansen / LP / DCC-GARCH)...",
+        [snap, cols, lags, horizon, boot_reps, lp_s, lp_r, lp_one_sd, dcc_col_a, dcc_col_b, out](quant::JobHandle& job) {
+            std::vector<int> idx;
+            std::vector<std::string> names;
+            for (const auto& c : cols) {
+                int ci = findColCi(*snap, c);
+                if (ci >= 0 && snap->columns[static_cast<size_t>(ci)].type == data::ColumnType::Numeric) {
+                    idx.push_back(ci);
+                    names.push_back(snap->columns[static_cast<size_t>(ci)].name);
+                }
+            }
+            if (idx.size() < 2) return;
+            const size_t nrows = snap->rowCount();
+            std::vector<size_t> valid;
+            for (size_t r = 0; r < nrows; ++r) {
+                bool ok = true;
+                for (int ci : idx) {
+                    if (!std::isfinite(snap->columns[static_cast<size_t>(ci)].numeric_values[r])) { ok = false; break; }
+                }
+                if (ok) valid.push_back(r);
+            }
+            const Eigen::Index T = static_cast<Eigen::Index>(valid.size());
+            const Eigen::Index K = static_cast<Eigen::Index>(idx.size());
+            if (T < 25) return;
+
+            Eigen::MatrixXd Y(T, K);
+            for (Eigen::Index t = 0; t < T; ++t) {
+                const size_t r = valid[static_cast<size_t>(t)];
+                for (Eigen::Index k = 0; k < K; ++k) {
+                    Y(t, k) = snap->columns[static_cast<size_t>(idx[static_cast<size_t>(k)])].numeric_values[r];
+                }
+            }
+
+            job.setProgress(0.25f);
+            out->var_res = quant::fitVarModel(Y, names, lags, horizon, boot_reps);
+
+            job.setProgress(0.55f);
+            out->joh_res = quant::runJohansenTest(Y, names, lags);
+
+            job.setProgress(0.72f);
+            const int sr = std::min(lp_r, static_cast<int>(K) - 1);
+            const int ss = std::min(lp_s, static_cast<int>(K) - 1);
+            std::vector<double> resp(static_cast<size_t>(T)), shock(static_cast<size_t>(T));
+            for (Eigen::Index t = 0; t < T; ++t) {
+                resp[static_cast<size_t>(t)] = Y(t, sr);
+                shock[static_cast<size_t>(t)] = Y(t, ss);
+            }
+            out->lp_res = quant::fitLocalProjections(resp, shock, Eigen::MatrixXd(0, 0),
+                                                     names[static_cast<size_t>(sr)], names[static_cast<size_t>(ss)],
+                                                     horizon, lags, lp_one_sd);
+
+            job.setProgress(0.88f);
+            const int da_ci = findColCi(*snap, dcc_col_a);
+            const int db_ci = findColCi(*snap, dcc_col_b);
+            if (da_ci >= 0 && db_ci >= 0 && da_ci != db_ci &&
+                snap->columns[static_cast<size_t>(da_ci)].type == data::ColumnType::Numeric &&
+                snap->columns[static_cast<size_t>(db_ci)].type == data::ColumnType::Numeric) {
+                std::vector<double> sa, sb;
+                sa.reserve(nrows);
+                sb.reserve(nrows);
+                for (size_t r = 0; r < nrows; ++r) {
+                    const double va = snap->columns[static_cast<size_t>(da_ci)].numeric_values[r];
+                    const double vb = snap->columns[static_cast<size_t>(db_ci)].numeric_values[r];
+                    if (std::isfinite(va) && std::isfinite(vb)) {
+                        sa.push_back(va);
+                        sb.push_back(vb);
+                    }
+                }
+                out->dcc_res = quant::fitDccGarch(sa, sb,
+                                                  snap->columns[static_cast<size_t>(da_ci)].name,
+                                                  snap->columns[static_cast<size_t>(db_ci)].name);
+            }
+            job.setProgress(0.99f);
+        },
+        [this, job_gen, out](const quant::JobHandle& job) {
+            if (job_gen != econ_job_gen || job.isCancelled() || !job.error.empty()) return;
+            econ.session.last_var = std::move(out->var_res);
+            econ.session.last_johansen = std::move(out->joh_res);
+            econ.session.last_lp = std::move(out->lp_res);
+            econ.session.last_dcc = std::move(out->dcc_res);
+            notifyPlotsDataChanged();
+        });
+}
+
+void AppState::runEconometricsSurvivalQuantileAsync() {
+    if (working_table.empty()) return;
+    const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
+    const std::string dep_col = econ.dep_col;
+    const std::vector<std::string> reg_cols = econ.regressor_cols;
+    const std::string dur_col = econ.surv_duration_col;
+    const std::string ev_col = econ.surv_event_col;
+    const uint64_t job_gen = ++econ_job_gen;
+
+    struct SqOut {
+        quant::SurvivalAnalysisResult surv;
+        std::vector<quant::QuantileProfilePoint> qprof;
+        std::string qvar;
+    };
+    auto out = std::make_shared<SqOut>();
+
+    worker.submit(
+        "Running Survival (KM + Cox PH) & Quantile Profile...",
+        [snap, dep_col, reg_cols, dur_col, ev_col, out](quant::JobHandle& job) {
+            const size_t nrows = snap->rowCount();
+            std::vector<int> x_idx;
+            std::vector<std::string> x_names;
+            for (const auto& rn : reg_cols) {
+                int ci = findColCi(*snap, rn);
+                if (ci >= 0 && snap->columns[static_cast<size_t>(ci)].type == data::ColumnType::Numeric) {
+                    x_idx.push_back(ci);
+                    x_names.push_back(snap->columns[static_cast<size_t>(ci)].name);
+                }
+            }
+
+            // 1. Survival Analysis
+            job.setProgress(0.25f);
+            const int di = findColCi(*snap, dur_col);
+            const int ei = findColCi(*snap, ev_col);
+            if (di >= 0 && ei >= 0 && !x_idx.empty()) {
+                std::vector<size_t> valid;
+                for (size_t r = 0; r < nrows; ++r) {
+                    bool ok = std::isfinite(snap->columns[static_cast<size_t>(di)].numeric_values[r]) &&
+                              std::isfinite(snap->columns[static_cast<size_t>(ei)].numeric_values[r]);
+                    for (int xi : x_idx) {
+                        if (!std::isfinite(snap->columns[static_cast<size_t>(xi)].numeric_values[r])) { ok = false; break; }
+                    }
+                    if (ok) valid.push_back(r);
+                }
+                if (valid.size() >= 15) {
+                    const size_t m = valid.size();
+                    std::vector<double> dur(m);
+                    std::vector<int> ev(m);
+                    Eigen::MatrixXd X(static_cast<Eigen::Index>(m), static_cast<Eigen::Index>(x_idx.size()));
+                    for (size_t i = 0; i < m; ++i) {
+                        const size_t r = valid[i];
+                        dur[i] = snap->columns[static_cast<size_t>(di)].numeric_values[r];
+                        ev[i] = (snap->columns[static_cast<size_t>(ei)].numeric_values[r] > 0.5) ? 1 : 0;
+                        for (size_t j = 0; j < x_idx.size(); ++j) {
+                            X(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) =
+                                snap->columns[static_cast<size_t>(x_idx[j])].numeric_values[r];
+                        }
+                    }
+                    out->surv = quant::fitSurvivalAnalysis(dur, ev, X, x_names);
+                }
+            }
+
+            // 2. Quantile Regression Profile across tau in [0.1, ..., 0.9]
+            job.setProgress(0.65f);
+            const int yi = findColCi(*snap, dep_col);
+            if (yi >= 0 && !x_idx.empty()) {
+                std::vector<size_t> valid;
+                for (size_t r = 0; r < nrows; ++r) {
+                    bool ok = std::isfinite(snap->columns[static_cast<size_t>(yi)].numeric_values[r]);
+                    for (int xi : x_idx) {
+                        if (!std::isfinite(snap->columns[static_cast<size_t>(xi)].numeric_values[r])) { ok = false; break; }
+                    }
+                    if (ok) valid.push_back(r);
+                }
+                if (valid.size() >= 15) {
+                    const Eigen::Index m = static_cast<Eigen::Index>(valid.size());
+                    Eigen::VectorXd y(m);
+                    Eigen::MatrixXd X(m, static_cast<Eigen::Index>(x_idx.size()));
+                    for (Eigen::Index i = 0; i < m; ++i) {
+                        const size_t r = valid[static_cast<size_t>(i)];
+                        y[i] = snap->columns[static_cast<size_t>(yi)].numeric_values[r];
+                        for (size_t j = 0; j < x_idx.size(); ++j) {
+                            X(i, static_cast<Eigen::Index>(j)) =
+                                snap->columns[static_cast<size_t>(x_idx[j])].numeric_values[r];
+                        }
+                    }
+                    out->qprof = quant::computeQuantileProfile(y, X, 0);
+                    out->qvar = x_names.front();
+                }
+            }
+            job.setProgress(0.98f);
+        },
+        [this, job_gen, out](const quant::JobHandle& job) {
+            if (job_gen != econ_job_gen || job.isCancelled() || !job.error.empty()) return;
+            econ.session.last_survival = std::move(out->surv);
+            econ.qreg_profile = std::move(out->qprof);
+            econ.qreg_profile_var = std::move(out->qvar);
+            notifyPlotsDataChanged();
+        });
+}
+
+void AppState::executeEconometricsCommand(const std::string& cmd) {
+    const std::string trimmed = data::trimWhitespace(cmd);
+    if (trimmed.empty()) return;
+    econ.console_output += "> " + trimmed + "\n";
+    auto res = quant::executeCommandLine(trimmed, working_table, econ.session, true);
+    if (!res.ok) {
+        econ.console_output += "[ERROR] " + res.error + "\n\n";
+        setToast(res.error, true, 5.0f);
+        return;
+    }
+    if (!res.text.empty()) {
+        econ.console_output += res.text + "\n";
+    }
+    if (res.table_modified) {
+        working_snapshot = std::make_shared<const data::DataTable>(working_table);
+        health_report = quant::computeDatasetHealth(working_table);
+        ++pipeline_generation;
+        ++working_table_gen;
+        syncEconometricsFromWorkbook();
+        setToast("Active table updated by command.", false, 3.0f);
+    }
+    notifyPlotsDataChanged();
+}
+
+void AppState::runEconometricsScript(const std::string& script) {
+    if (data::trimWhitespace(script).empty()) return;
+    econ.console_output += "--- Running .fk Script ---\n";
+    auto res = quant::executeScriptText(script, working_table, econ.session);
+    econ.console_output += res.text + "\n";
+    if (!res.ok) {
+        setToast(res.error, true, 6.0f);
+    } else {
+        setToast("Script completed cleanly.", false, 3.5f);
+    }
+    if (res.table_modified) {
+        working_snapshot = std::make_shared<const data::DataTable>(working_table);
+        health_report = quant::computeDatasetHealth(working_table);
+        ++pipeline_generation;
+        ++working_table_gen;
+        syncEconometricsFromWorkbook();
+    }
+    notifyPlotsDataChanged();
+}
+
+void AppState::exportStataDtaAsync(const std::string& filepath) {
+    if (filepath.empty()) return;
+    const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
+    auto err = std::make_shared<std::string>();
+    worker.submit(
+        "Exporting Stata .dta...",
+        [snap, filepath, err](quant::JobHandle& job) {
+            job.setProgress(0.3f);
+            data::exportTableToStataDta(*snap, filepath, *err);
+        },
+        [this, filepath, err](const quant::JobHandle& job) {
+            if (job.isCancelled()) return;
+            if (!job.error.empty()) setToast("Stata .dta export failed: " + job.error, true, 6.0f);
+            else if (!err->empty()) setToast(*err, true, 6.0f);
+            else setToast("Exported Stata .dta to " + std::filesystem::path(filepath).filename().string(), false);
+        });
+}
+
+void AppState::exportEsttabAsync(const std::string& format_tag, const std::string& filepath) {
+    if (filepath.empty()) return;
+    const auto specs = econ.session.stored_specs;
+    const auto titles = econ.session.stored_titles;
+    auto err = std::make_shared<std::string>();
+    worker.submit(
+        "Exporting Regression Table...",
+        [specs, titles, format_tag, filepath, err](quant::JobHandle& job) {
+            job.setProgress(0.4f);
+            quant::exportEsttabFile(specs, titles, format_tag, filepath, *err);
+        },
+        [this, filepath, err](const quant::JobHandle& job) {
+            if (job.isCancelled()) return;
+            if (!job.error.empty()) setToast("esttab export failed: " + job.error, true, 6.0f);
+            else if (!err->empty()) setToast(*err, true, 6.0f);
+            else setToast("Exported regression table to " + std::filesystem::path(filepath).filename().string(), false);
+        });
+}
+
 void AppState::exportCsvAsync(const std::string& filepath) {
     if (filepath.empty()) return;
     const auto snap = working_snapshot ? working_snapshot : std::make_shared<const data::DataTable>(working_table);
@@ -1495,9 +2352,10 @@ std::string openNativeFileDialog() {
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = GetActiveWindow();
     ofn.lpstrFilter =
-        L"Supported Datasets (*.xlsx;*.csv;*.tsv;*.json)\0*.xlsx;*.csv;*.tsv;*.json\0"
+        L"Supported Datasets (*.xlsx;*.csv;*.tsv;*.json;*.dta)\0*.xlsx;*.csv;*.tsv;*.json;*.dta\0"
         L"Excel Workbooks (*.xlsx)\0*.xlsx\0"
         L"CSV / TSV Files (*.csv;*.tsv)\0*.csv;*.tsv\0"
+        L"Stata Datasets (*.dta)\0*.dta\0"
         L"JSON Datasets (*.json)\0*.json\0"
         L"All Files (*.*)\0*.*\0";
     ofn.lpstrFile = file_buf;

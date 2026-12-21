@@ -98,10 +98,10 @@ std::vector<double> prepareReturnSeries(const std::vector<double>& series, bool*
         max_v = std::max(max_v, v);
     }
 
-    // Heuristic: strictly positive series with values > 1.5 are prices/levels -> convert to log returns
-    const bool looks_like_levels = all_positive && (max_v > 1.5 || min_v > 0.5);
-    if (converted_from_levels) *converted_from_levels = looks_like_levels;
-    if (!looks_like_levels) {
+    // Heuristic: strictly positive series above 1.5 are prices, not returns (unless something went badly wrong)
+    const bool smells_like_prices = all_positive && (max_v > 1.5 || min_v > 0.5);
+    if (converted_from_levels) *converted_from_levels = smells_like_prices;
+    if (!smells_like_prices) {
         return clean;
     }
 
@@ -131,6 +131,7 @@ VolatilityModelResult fitEwmaVolatility(const std::vector<double>& returns,
         }
     }
 
+    // RiskMetrics decay: high enough that last month's shock is only "transitory"
     lambda = std::clamp(lambda, 0.50, 0.995);
     res.lambda = lambda;
     res.alpha = 1.0 - lambda;
@@ -226,8 +227,9 @@ VolatilityModelResult fitGarch11(const std::vector<double>& returns,
 
     auto evalScaled = [&](const Eigen::VectorXd& u, Eigen::VectorXd* g_out, Eigen::MatrixXd* h_out) -> double {
         if (u.size() != 3 || !u.allFinite()) return std::numeric_limits<double>::quiet_NaN();
-        const double pers = u(1) + u(2);
-        if (u(0) <= 1e-9 || u(1) < 0.0 || u(2) < 0.0 || pers >= 0.998) {
+        // Keep persistence strictly below 1 so forecast variance does not drift into IGARCH infinity
+        const double vol_persistence = u(1) + u(2);
+        if (u(0) <= 1e-9 || u(1) < 0.0 || u(2) < 0.0 || vol_persistence >= 0.998) {
             return std::numeric_limits<double>::quiet_NaN();
         }
         Eigen::VectorXd theta(3);
@@ -307,7 +309,7 @@ VolatilityModelResult fitGarch11(const std::vector<double>& returns,
             Eigen::MatrixXd h_inv = ldlt.solve(Eigen::MatrixXd::Identity(3, 3));
             Eigen::MatrixXd cov_u = h_inv * j_u * h_inv;
             if (!cov_u.allFinite() || cov_u.diagonal().minCoeff() <= 0.0) {
-                cov_u = h_inv; // Pure Fisher Information fallback
+                cov_u = h_inv; // Pure Fisher Information fallback when the sandwich loses positive definiteness
             }
             if (cov_u.allFinite()) {
                 if (cov_u(0, 0) > 0.0) res.se_omega = std::sqrt(cov_u(0, 0)) * s2;
@@ -520,8 +522,9 @@ VolatilityModelResult fitGjrGarch11(const std::vector<double>& returns,
         res.abs_returns[t] = std::abs(eps[t]);
         if (t > 0) {
             const double e_prev = eps[t - 1];
-            const double ind = (e_prev < 0.0) ? 1.0 : 0.0;
-            h2 = omega + (alpha + gamma * ind) * e_prev * e_prev + beta * h2;
+            // Leverage effect: downside shocks move volatility more than upside surprises
+            const double bad_news = (e_prev < 0.0) ? 1.0 : 0.0;
+            h2 = omega + (alpha + gamma * bad_news) * e_prev * e_prev + beta * h2;
         }
         h2 = std::max(h2, 1e-14);
         res.cond_vol[t] = std::sqrt(h2);

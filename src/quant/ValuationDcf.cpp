@@ -28,14 +28,16 @@ WaccResult computeWacc(const WaccInputs& in) {
 
     const double E = std::max(0.0, in.equity_market_value);
     const double D = std::max(0.0, in.total_debt);
-    const double total = E + D;
-    if (total > 1e-9) {
-        r.weight_equity = E / total;
-        r.weight_debt = D / total;
+    const double total_capital = E + D;
+    if (total_capital > 1e-9) {
+        r.weight_equity = E / total_capital;
+        r.weight_debt = D / total_capital;
     } else {
+        // Zero capital structure on file; invoke Modigliani-Miller and default to 100% equity
         r.weight_equity = 1.0;
         r.weight_debt = 0.0;
     }
+    // Clamp away ZIRP fantasies and distressed-debt territory
     r.wacc = std::clamp(r.weight_equity * r.cost_of_equity + r.weight_debt * r.after_tax_cost_of_debt, 0.015, 0.45);
     return r;
 }
@@ -89,12 +91,12 @@ DcfValuationResult runDcfValuation(const DcfAssumptions& a, const WaccResult& wa
     const auto& last = res.years.back();
     const double disc_N = last.discount_factor;
 
-    // 1. Gordon Growth Perpetuity Terminal Value (strictly enforce wacc > g + 25bps)
-    const double g_eff = std::min(a.terminal_growth, wacc.wacc - 0.0025);
-    res.terminal_value_gordon = last.ufcf * (1.0 + g_eff) / (wacc.wacc - g_eff);
+    // 1. Gordon Growth Perpetuity Terminal Value (keep wacc > g + 25bps, since infinite EV upsets auditors)
+    const double g_capped = std::min(a.terminal_growth, wacc.wacc - 0.0025);
+    res.terminal_value_gordon = last.ufcf * (1.0 + g_capped) / (wacc.wacc - g_capped);
     res.pv_terminal_gordon = res.terminal_value_gordon * disc_N;
 
-    // 2. Exit EV/EBITDA Multiple Terminal Value
+    // 2. Exit EV/EBITDA Multiple Terminal Value (mark-to-multiple, where the last row drives 80% of EV)
     res.terminal_value_multiple = std::max(0.0, last.ebitda * a.exit_ebitda_multiple);
     res.pv_terminal_multiple = res.terminal_value_multiple * disc_N;
 
@@ -186,7 +188,7 @@ MonteCarloDcfResult runMonteCarloDcf(const DcfAssumptions& a,
     const size_t n_blocks = (static_cast<size_t>(N_sim) + kBlock - 1) / kBlock;
     std::vector<std::vector<double>> block_prices(n_blocks);
     std::vector<double> block_sums(n_blocks, 0.0);
-    std::vector<size_t> block_above(n_blocks, 0);
+    std::vector<size_t> block_beats_mkt(n_blocks, 0);
 
     auto splitmix64 = [](uint64_t x) noexcept {
         x += 0x9E3779B97F4A7C15ULL;
@@ -202,39 +204,40 @@ MonteCarloDcfResult runMonteCarloDcf(const DcfAssumptions& a,
         out_p.reserve(i_end - i_begin);
 
         std::mt19937_64 rng(splitmix64(mc_cfg.seed ^ (blk * 0x9E3779B97F4A7C15ULL)));
-        std::normal_distribution<double> zdist(0.0, 1.0);
+        std::normal_distribution<double> gaussian_wish(0.0, 1.0);
         double local_sum = 0.0;
-        size_t local_above = 0;
+        size_t local_beats_mkt = 0;
 
         for (size_t i = i_begin; i < i_end; ++i) {
             DcfAssumptions ac = a;
             WaccResult wr = base_wacc;
 
-            ac.stage1_growth = std::clamp(a.stage1_growth + mc_cfg.growth_std * zdist(rng), -0.15, 0.60);
-            ac.stage2_growth = std::clamp(a.stage2_growth + 0.5 * mc_cfg.growth_std * zdist(rng), -0.05, 0.30);
-            ac.target_ebit_margin = std::clamp(a.target_ebit_margin + mc_cfg.margin_std * zdist(rng), 0.02, 0.70);
-            wr.wacc = std::clamp(base_wacc.wacc + mc_cfg.wacc_std * zdist(rng), 0.04, 0.30);
-            ac.terminal_growth = std::clamp(a.terminal_growth + mc_cfg.term_growth_std * zdist(rng), 0.0, wr.wacc - 0.005);
+            // Perturb inputs independently, ceteris paribus, because correlated macro regimes spoil clean histograms
+            ac.stage1_growth = std::clamp(a.stage1_growth + mc_cfg.growth_std * gaussian_wish(rng), -0.15, 0.60);
+            ac.stage2_growth = std::clamp(a.stage2_growth + 0.5 * mc_cfg.growth_std * gaussian_wish(rng), -0.05, 0.30);
+            ac.target_ebit_margin = std::clamp(a.target_ebit_margin + mc_cfg.margin_std * gaussian_wish(rng), 0.02, 0.70);
+            wr.wacc = std::clamp(base_wacc.wacc + mc_cfg.wacc_std * gaussian_wish(rng), 0.04, 0.30);
+            ac.terminal_growth = std::clamp(a.terminal_growth + mc_cfg.term_growth_std * gaussian_wish(rng), 0.0, wr.wacc - 0.005);
 
             const auto v = runDcfValuation(ac, wr);
             if (v.ok && std::isfinite(v.implied_price_blended)) {
                 out_p.push_back(v.implied_price_blended);
                 local_sum += v.implied_price_blended;
-                if (v.implied_price_blended > a.current_share_price) ++local_above;
+                if (v.implied_price_blended > a.current_share_price) ++local_beats_mkt;
             }
         }
         block_sums[blk] = local_sum;
-        block_above[blk] = local_above;
+        block_beats_mkt[blk] = local_beats_mkt;
     });
 
     std::vector<double> prices;
     prices.reserve(static_cast<size_t>(N_sim));
     double sum = 0.0;
-    size_t above_mkt = 0;
+    size_t beats_mr_market = 0;
     for (size_t blk = 0; blk < n_blocks; ++blk) {
         prices.insert(prices.end(), block_prices[blk].begin(), block_prices[blk].end());
         sum += block_sums[blk];
-        above_mkt += block_above[blk];
+        beats_mr_market += block_beats_mkt[blk];
     }
 
     if (prices.size() < 20) return res;
@@ -246,7 +249,7 @@ MonteCarloDcfResult runMonteCarloDcf(const DcfAssumptions& a,
     res.median_price = quantileSorted(prices, 0.50);
     res.p75_price = quantileSorted(prices, 0.75);
     res.p90_price = quantileSorted(prices, 0.90);
-    res.prob_undervalued_pct = 100.0 * static_cast<double>(above_mkt) / static_cast<double>(prices.size());
+    res.prob_undervalued_pct = 100.0 * static_cast<double>(beats_mr_market) / static_cast<double>(prices.size());
 
     const double lo = quantileSorted(prices, 0.01);
     const double hi = quantileSorted(prices, 0.99);

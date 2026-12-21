@@ -1,3 +1,6 @@
+#include "data/Parsers.h"
+#include "data/SampleDatasets.h"
+#include "quant/CommandEngine.h"
 #include "ui/AppState.h"
 #include "ui/Theme.h"
 #include "ui/WorkbenchShell.h"
@@ -11,6 +14,9 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
 #include <string>
 
 namespace {
@@ -57,9 +63,85 @@ float computeEffectiveScale(float dpi_scale, float user_zoom, int screen_w) {
     return std::clamp(dpi_scale * viewport_fit * user_zoom, 0.72f, 2.75f);
 }
 
+int runHeadlessCli(const std::string& script_path,
+                   const std::string& data_path,
+                   const std::string& sample_name,
+                   const std::string& out_log_path) {
+    fiskal::data::Workbook wb;
+    if (!data_path.empty()) {
+        auto loaded = fiskal::data::loadWorkbookFromFile(data_path);
+        if (!loaded.ok()) {
+            std::cerr << "[Fiskal CLI] Failed to load dataset '" << data_path << "': " << loaded.error << "\n";
+            return 1;
+        }
+        wb = std::move(loaded.workbook);
+    } else {
+        auto id = fiskal::data::SampleDatasetId::PanelEconometricsLab;
+        const std::string low = fiskal::data::toLowerAscii(sample_name);
+        if (low == "market") id = fiskal::data::SampleDatasetId::MultiAssetBasket;
+        else if (low == "corp" || low == "corporate") id = fiskal::data::SampleDatasetId::CorporateFinancials;
+        else if (low == "saas") id = fiskal::data::SampleDatasetId::SaasRevenueSeasonality;
+        else if (low == "macro" || low == "yield") id = fiskal::data::SampleDatasetId::SovereignYieldMacro;
+        wb = fiskal::data::createSampleDataset(id);
+    }
+
+    auto* sheet = wb.activeSheet();
+    if (!sheet) {
+        std::cerr << "[Fiskal CLI] Loaded workbook has no active sheet.\n";
+        return 1;
+    }
+
+    std::ifstream in(script_path);
+    if (!in) {
+        std::cerr << "[Fiskal CLI] Unable to open script file: " << script_path << "\n";
+        return 1;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+
+    fiskal::quant::CommandSession session;
+    auto res = fiskal::quant::executeScriptText(ss.str(), *sheet, session);
+
+    if (!out_log_path.empty()) {
+        std::ofstream fout(out_log_path, std::ios::binary | std::ios::trunc);
+        if (fout) fout << res.text;
+    }
+    std::cout << res.text;
+    if (!res.ok) {
+        std::cerr << "[Fiskal CLI] Script aborted: " << res.error << "\n";
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    std::string cli_script;
+    std::string cli_data;
+    std::string cli_sample = "panel";
+    std::string cli_out;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if ((arg == "--run" || arg == "-r") && i + 1 < argc) {
+            cli_script = argv[++i];
+        } else if ((arg == "--data" || arg == "-d") && i + 1 < argc) {
+            cli_data = argv[++i];
+        } else if ((arg == "--sample" || arg == "-s") && i + 1 < argc) {
+            cli_sample = argv[++i];
+        } else if ((arg == "--out" || arg == "-o") && i + 1 < argc) {
+            cli_out = argv[++i];
+        } else if (arg == "--help" || arg == "-h") {
+            std::cout << "Fiskal's Analysis Tool\n"
+                      << "Usage:\n"
+                      << "  FiskalsAnalysisTool.exe                       Launch desktop GUI\n"
+                      << "  FiskalsAnalysisTool.exe --run <script.fk> [--data <file.csv|.xlsx|.dta>] [--sample panel|market|corp|saas|macro] [--out <log.txt>]\n";
+            return 0;
+        }
+    }
+    if (!cli_script.empty()) {
+        return runHeadlessCli(cli_script, cli_data, cli_sample, cli_out);
+    }
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT);
     InitWindow(1280, 760, "Fiskal's Analysis Tool");
     SetTargetFPS(60);

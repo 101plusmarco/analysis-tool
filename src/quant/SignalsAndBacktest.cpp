@@ -95,7 +95,7 @@ DecompositionResult runHodrickPrescottFilter(const std::vector<double>& y, doubl
     const size_t n = y.size();
     if (n < 6) return res;
 
-    // Sparse banded system (I + lambda * D2^T D2) * g = y
+    // Sparse banded HP filter (Hamilton 2018 objects; macro desks run it anyway)
     using Triplet = Eigen::Triplet<double>;
     std::vector<Triplet> trips;
     trips.reserve(n * 5);
@@ -157,6 +157,7 @@ DecompositionResult runStlDecomposition(const std::vector<double>& y, int season
         std::vector<double> deseason(n);
         for (size_t i = 0; i < n; ++i) deseason[i] = y[i] - seasonal[i];
 
+        // Ravn-Uhlig textbook magic numbers (14400 monthly, 1600 quarterly)
         const double hp_lam = (m >= 12) ? 14400.0 : 1600.0;
         const auto hp = runHodrickPrescottFilter(deseason, hp_lam);
         trend = hp.ok ? hp.trend : deseason;
@@ -274,6 +275,7 @@ HmmRegimeResult fitGaussianHmm(const std::vector<double>& returns, int num_state
     std::vector<double> mu(static_cast<size_t>(K), mean_all);
     std::vector<double> var(static_cast<size_t>(K), var_all);
 
+    // Sticky 90% self-transition prior: regimes persist right up until the week you size up
     for (int i = 0; i < K; ++i) {
         for (int j = 0; j < K; ++j) {
             A[static_cast<size_t>(i)][static_cast<size_t>(j)] = (i == j) ? 0.90 : (0.10 / static_cast<double>(K - 1));
@@ -389,6 +391,7 @@ HmmRegimeResult fitGaussianHmm(const std::vector<double>& returns, int num_state
                 const double d = returns[t] - mu[static_cast<size_t>(i)];
                 v_num += gamma[t][static_cast<size_t>(i)] * d * d;
             }
+            // Floor state variance so one quiet stretch does not collapse into a Dirac delta
             var[static_cast<size_t>(i)] = std::max(v_num / den_g, var_all * 0.02);
         }
         double pi_sum = 0.0;
@@ -715,7 +718,7 @@ BacktestResult runStrategyBacktest(const std::vector<double>& raw_prices,
         }
     }
 
-    // Generate causal target position at end of bar t (executed on bar t+1!)
+    // Generate causal target position at bar t close (executed on bar t+1; no look-ahead alpha allowed)
     res.positions.assign(n, 0);
     int cur_pos = 0;
     int warmup_i = std::max({cfg.ema_slow_period, cfg.rsi_period, cfg.bb_period, 10});
@@ -751,7 +754,7 @@ BacktestResult runStrategyBacktest(const std::vector<double>& raw_prices,
         res.positions[t] = cur_pos;
     }
 
-    // Simulate bar-by-bar execution with commissions + slippage (causal: pos[t-1] earns return from t-1 -> t)
+    // Commissions and slippage: the friction where most backtest Sharpe ratios quietly expire
     const double cost_per_unit_turn = (cfg.commission_bps + cfg.slippage_bps) * 1e-4;
     std::vector<double> bh_rets(n - 1, 0.0);
     res.strategy_returns.assign(n - 1, 0.0);

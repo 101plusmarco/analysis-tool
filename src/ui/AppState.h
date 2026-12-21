@@ -3,6 +3,7 @@
 #include "data/Dataset.h"
 #include "data/SampleDatasets.h"
 #include "data/Transforms.h"
+#include "quant/CommandEngine.h"
 #include "quant/CorporateFinance.h"
 #include "quant/DerivativesAndRates.h"
 #include "quant/DescriptiveStats.h"
@@ -10,11 +11,13 @@
 #include "quant/FactorAnalysis.h"
 #include "quant/ForecastModels.h"
 #include "quant/FpaAnalytics.h"
+#include "quant/MacroEconometrics.h"
 #include "quant/MlForecasters.h"
 #include "quant/PortfolioOpt.h"
 #include "quant/RiskAnalytics.h"
 #include "quant/SignalsAndBacktest.h"
 #include "quant/StatArb.h"
+#include "quant/StataEconometrics.h"
 #include "quant/ValidationAndSim.h"
 #include "quant/ValuationDcf.h"
 #include "quant/VolatilityModels.h"
@@ -33,7 +36,8 @@ enum class WorkspaceTab {
     PortfolioStatArb,
     CorporateDcf,
     DerivativesRates,
-    SignalsBacktest
+    SignalsBacktest,
+    Econometrics
 };
 
 const char* workspaceTabLabel(WorkspaceTab tab) noexcept;
@@ -224,6 +228,67 @@ struct SignalsBacktestState {
     quant::BacktestResult backtest;
 };
 
+struct EconometricsState {
+    int active_subtab = 0; // 0=Regression/Panel/GLM, 1=Causal (DiD/RDD/PSM), 2=Macro (VAR/LP/DCC), 3=Survival/Quantile, 4=Console/Script
+    uint64_t synced_working_gen = 0;
+    std::vector<std::string> synced_schema_cols;
+
+    // 0=Robust OLS, 1=Panel FE (1-Way), 2=Panel FE (2-Way), 3=Panel RE + Hausman,
+    // 4=IV 2SLS, 5=IV 2-Step GMM, 6=Logit, 7=Probit, 8=Poisson, 9=NegBin, 10=Quantile Reg, 11=Tobit
+    int model_kind = 1;
+    quant::VceType vce_type = quant::VceType::HC1;
+    bool run_wild_boot = false;
+    int wild_boot_reps = 399;
+
+    // Column bindings
+    std::string dep_col;
+    std::vector<std::string> regressor_cols;
+    std::string entity_col;
+    std::string time_col;
+    std::string cluster2_col;
+    std::string endog_col;
+    std::string instr_col;
+
+    // Causal bindings
+    std::string did_treated_col;
+    std::string did_post_col;
+    std::string did_reltime_col;
+    std::string rdd_running_col;
+    double rdd_cutoff = 50.0;
+    double rdd_bandwidth = -1.0;
+
+    // Survival & Quantile / Tobit parameters
+    std::string surv_duration_col;
+    std::string surv_event_col;
+    double quantile_tau = 0.50;
+    double tobit_lower = 0.0;
+
+    // Macro parameters
+    std::vector<std::string> macro_cols;
+    int var_lags = 2;
+    int var_horizon = 12;
+    int var_boot_reps = 100;
+    int irf_shock_idx = 0;
+    int irf_response_idx = 1;
+    int lp_shock_idx = 0;
+    int lp_response_idx = 1;
+    bool lp_one_sd_shock = true;
+    std::string dcc_col_a;
+    std::string dcc_col_b;
+
+    // Estimation session & results
+    quant::CommandSession session;
+    quant::WildBootstrapResult wild_boot;
+    std::vector<quant::QuantileProfilePoint> qreg_profile;
+    std::string qreg_profile_var;
+
+    // Console & Script UI state
+    char command_input[512] = {};
+    char spec_title_buf[64] = {};
+    std::string console_output;
+    char script_editor[8192] = {};
+};
+
 struct AppState {
     // Core data
     data::Workbook workbook;
@@ -238,6 +303,7 @@ struct AppState {
     std::vector<size_t> raw_col_missing_counts;
     uint64_t workbook_gen = 0;
     uint64_t pipeline_generation = 0;
+    uint64_t working_table_gen = 0;
 
     // Phase 2: Forecast Lab state
     ForecastLabState forecast;
@@ -259,6 +325,10 @@ struct AppState {
     DerivativesRatesState derivatives;
     SignalsBacktestState signals;
     uint64_t signals_job_gen = 0;
+
+    // Econometrics & Research Workbench state
+    EconometricsState econ;
+    uint64_t econ_job_gen = 0;
 
     // Navigation & layout
     WorkspaceTab active_tab = WorkspaceTab::DataEtl;
@@ -320,8 +390,19 @@ struct AppState {
     void recomputeDerivativesAndRates();
     void runSignalsAndBacktestAsync();
 
+    // Econometrics & Research Suite runners
+    void syncEconometricsFromWorkbook();
+    void runEconometricsModelAsync();
+    void runEconometricsCausalAsync();
+    void runEconometricsMacroAsync();
+    void runEconometricsSurvivalQuantileAsync();
+    void executeEconometricsCommand(const std::string& cmd);
+    void runEconometricsScript(const std::string& script);
+
     void exportCsvAsync(const std::string& filepath);
     void exportXlsxAsync(const std::string& filepath);
+    void exportStataDtaAsync(const std::string& filepath);
+    void exportEsttabAsync(const std::string& format_tag, const std::string& filepath);
     void exportMarkdownAsync(const std::string& filepath);
     void exportHtmlAsync(const std::string& filepath);
     void requestPngSnapshot(const std::string& filepath);

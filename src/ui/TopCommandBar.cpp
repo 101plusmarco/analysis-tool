@@ -42,7 +42,7 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
             }
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Open .xlsx, .csv, .tsv, or .json (or drag & drop anywhere)");
+            ImGui::SetTooltip("Open .xlsx, .csv, .tsv, .json, or Stata .dta (or drag & drop anywhere)");
         }
 
         ImGui::SameLine(0.0f, dp(6.0f));
@@ -79,6 +79,10 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
                 const std::string p_out = saveNativeFileDialog("fiskals_report.xlsx", "Excel Workbook (*.xlsx)", "xlsx");
                 state.exportXlsxAsync(p_out);
             }
+            if (ImGui::MenuItem("Export Stata Dataset (.dta)")) {
+                const std::string p_out = saveNativeFileDialog("fiskals_data.dta", "Stata Dataset (*.dta)", "dta");
+                state.exportStataDtaAsync(p_out);
+            }
             ImGui::Separator();
             if (ImGui::MenuItem("Export Analytical Tearsheet (.md)")) {
                 const std::string p_out = saveNativeFileDialog("fiskals_tearsheet.md", "Markdown (*.md)", "md");
@@ -102,7 +106,7 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
         const float right_margin = dp(12.0f);
         const float toggles_start_x = viewport_width - toggles_w - right_margin;
 
-        const char* drop_hint = "Drop .xlsx/.csv/.json  |  ";
+        const char* drop_hint = "Drop .xlsx/.csv/.json/.dta  |  ";
         const std::string& src_name = state.workbook.source_name;
         const float badge_w = ImGui::CalcTextSize(drop_hint).x + ImGui::CalcTextSize(src_name.c_str()).x;
         const float after_buttons_x = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x + dp(16.0f);
@@ -132,17 +136,18 @@ float drawTopCommandBar(AppState& state, float viewport_width) {
         ImGui::Spacing();
 
         // Row 2: Segmented Workspace Tabs
-        static constexpr std::array<WorkspaceTab, 7> kTabs = {
+        static constexpr std::array<WorkspaceTab, 8> kTabs = {
             WorkspaceTab::DataEtl,
             WorkspaceTab::ForecastLab,
             WorkspaceTab::RiskFactors,
             WorkspaceTab::PortfolioStatArb,
             WorkspaceTab::CorporateDcf,
             WorkspaceTab::DerivativesRates,
-            WorkspaceTab::SignalsBacktest
+            WorkspaceTab::SignalsBacktest,
+            WorkspaceTab::Econometrics
         };
 
-        const bool compact_tabs = (viewport_width < dp(1040.0f));
+        const bool compact_tabs = (viewport_width < dp(1220.0f));
         if (compact_tabs) {
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(dp(6.0f), dp(4.0f)));
         }

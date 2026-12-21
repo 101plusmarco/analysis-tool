@@ -184,7 +184,7 @@ double advanceUtcTimestamp(double base_unix_seconds,
 }
 
 double excelSerialToUtcTimestamp(double serial) noexcept {
-    // Excel 1900 system has the intentional 1900-02-29 leap bug: day 25569 == 1970-01-01
+    // Excel 1900 system preserves the 1900-02-29 leap-year bug for Lotus 1-2-3 compatibility: day 25569 == 1970-01-01
     return (serial - 25569.0) * kSecondsPerDay;
 }
 
@@ -249,6 +249,7 @@ std::string toLowerAscii(std::string_view s) {
     return out;
 }
 
+// The many dialects in which spreadsheets decline to report a number
 bool isMissingToken(std::string_view token) noexcept {
     std::string t = trimWhitespace(token);
     if (t.empty()) return true;
@@ -268,7 +269,7 @@ ParsedNumber parseFinancialNumber(std::string_view token) noexcept {
 
     bool negative = false;
     bool has_sign = false;
-    // Accounting negative notation: (320.00) or ($1,240.50)
+    // Accounting negative notation: (320.00) or ($1,240.50), because minus signs look pessimistic in filings
     if (s.size() >= 3 && s.front() == '(' && s.back() == ')') {
         negative = true;
         has_sign = true;

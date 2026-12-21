@@ -18,7 +18,7 @@ double twoSidedStudentTPValue(double t_stat, double df) noexcept {
     if (!std::isfinite(t_stat) || !std::isfinite(df) || df <= 0.0) return 1.0;
     const double a = std::abs(t_stat);
     if (df > 120.0) return twoSidedNormalPValue(a);
-    // Exact closed form for df = 1 (Cauchy) and df = 2
+    // Exact closed form for df = 1 (Cauchy, where sample means go to die) and df = 2
     if (std::abs(df - 1.0) < 1e-6) {
         return std::clamp(1.0 - (2.0 / 3.14159265358979323846) * std::atan(a), 0.0, 1.0);
     }
@@ -90,6 +90,7 @@ FactorRegressionReport runFactorRegression(
     const double sse = ols.residuals.squaredNorm();
     const double ssr = std::max(0.0, sst - sse);
     if (sse <= 1e-24 && ssr > 1e-24 && df_model > 0.0) {
+        // Perfect fit: either an accounting identity or someone regressed a series on itself
         rep.f_stat = std::numeric_limits<double>::infinity();
         rep.f_pvalue = 0.0;
     } else {
@@ -120,12 +121,12 @@ FactorRegressionReport runFactorRegression(
     rep.coefs[0].ann_return_contrib_pct = rep.alpha_ann_pct;
     rep.coefs[0].significant_5pct = (rep.coefs[0].p_value < 0.05);
 
-    double explained = 0.0;
+    double factor_attributed_ret = 0.0;
     for (size_t j = 0; j < k; ++j) {
         const Eigen::Index col = static_cast<Eigen::Index>(j + 1);
         const double f_mean = X.col(col).mean();
         const double contrib = ols.beta(col) * f_mean * ppy * 100.0;
-        explained += contrib;
+        factor_attributed_ret += contrib;
 
         rep.coefs[j + 1].name = factor_names[j];
         rep.coefs[j + 1].beta = ols.beta(col);
@@ -135,7 +136,7 @@ FactorRegressionReport runFactorRegression(
         rep.coefs[j + 1].ann_return_contrib_pct = contrib;
         rep.coefs[j + 1].significant_5pct = (rep.coefs[j + 1].p_value < 0.05);
     }
-    rep.explained_ann_return_pct = explained;
+    rep.explained_ann_return_pct = factor_attributed_ret;
     rep.ok = true;
     return rep;
 }
@@ -190,7 +191,7 @@ CapmRollingReport runCapmAnalysis(
     rep.r_squared = full.r_squared;
     rep.jensen_alpha = rep.alpha_ann;
 
-    // Rolling CAPM Alpha & Beta (guard lo <= hi for 12 <= n <= 19)
+    // Rolling CAPM Alpha & Beta, since constant beta only survives in textbook problem sets
     const int max_win = static_cast<int>(n / 2);
     const int win = (max_win >= 10) ? std::clamp(rolling_window, 10, max_win) : max_win;
     rep.window = win;
@@ -219,13 +220,13 @@ CapmRollingReport runCapmAnalysis(
                 syy += dy * dy;
                 sxy += dx * dy;
             }
-            const double b = (sxx > 1e-18) ? (sxy / sxx) : 0.0;
-            const double a = (my - b * mx) * ppy;
+            const double win_beta = (sxx > 1e-18) ? (sxy / sxx) : 0.0;
+            const double win_alpha_ann = (my - win_beta * mx) * ppy;
             const double r2 = (sxx > 1e-18 && syy > 1e-18) ? std::clamp((sxy * sxy) / (sxx * syy), 0.0, 1.0) : 0.0;
 
             rep.rolling_indices.push_back(end - 1);
-            rep.rolling_beta.push_back(b);
-            rep.rolling_alpha_ann.push_back(a);
+            rep.rolling_beta.push_back(win_beta);
+            rep.rolling_alpha_ann.push_back(win_alpha_ann);
             rep.rolling_r2.push_back(r2);
         }
     }

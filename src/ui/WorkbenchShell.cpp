@@ -4,6 +4,7 @@
 #include "ui/DataEtlWorkspace.h"
 #include "ui/DataInspector.h"
 #include "ui/DerivativesRatesWorkspace.h"
+#include "ui/EconometricsWorkspace.h"
 #include "ui/ForecastLabWorkspace.h"
 #include "ui/PortfolioStatArbWorkspace.h"
 #include "ui/RiskFactorsWorkspace.h"
@@ -124,6 +125,10 @@ void drawWorkbenchShell(AppState& state, float viewport_width, float viewport_he
         case WorkspaceTab::SignalsBacktest:
             drawSignalsBacktestCenterWorkspace(state, center_x, body_y, center_w, body_h);
             if (show_right) drawSignalsBacktestRightPanel(state, center_x + center_w, body_y, right_w, body_h);
+            break;
+        case WorkspaceTab::Econometrics:
+            drawEconometricsCenterWorkspace(state, center_x, body_y, center_w, body_h);
+            if (show_right) drawEconometricsRightPanel(state, center_x + center_w, body_y, right_w, body_h);
             break;
     }
 

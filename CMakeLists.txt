@@ -139,6 +139,7 @@ add_library(fiskal_core STATIC
     src/data/Exporters.cpp
     src/data/GoogleSheetsFetcher.cpp
     src/data/Transforms.cpp
+    src/data/StataDta.cpp
     src/data/SampleDatasets.cpp
     src/quant/DescriptiveStats.cpp
     src/quant/WorkerPool.cpp
@@ -157,6 +158,10 @@ add_library(fiskal_core STATIC
     src/quant/FpaAnalytics.cpp
     src/quant/DerivativesAndRates.cpp
     src/quant/SignalsAndBacktest.cpp
+    src/quant/StataEconometrics.cpp
+    src/quant/StataEconometricsGlm.cpp
+    src/quant/MacroEconometrics.cpp
+    src/quant/CommandEngine.cpp
 )
 target_include_directories(fiskal_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -194,6 +199,7 @@ add_executable(fiskals_analysis_tool
     src/ui/CorporateDcfWorkspace.cpp
     src/ui/DerivativesRatesWorkspace.cpp
     src/ui/SignalsBacktestWorkspace.cpp
+    src/ui/EconometricsWorkspace.cpp
     src/ui/WorkbenchShell.cpp
 )
 target_include_directories(fiskals_analysis_tool PRIVATE
@@ -268,4 +274,15 @@ if(FISKAL_BUILD_TESTS)
         target_compile_options(fiskal_audit_regressions PRIVATE -Wall -Wextra)
     endif()
     add_test(NAME fiskal_audit_regressions COMMAND fiskal_audit_regressions)
+
+    add_executable(fiskal_econometrics_tests
+        tests/test_econometrics.cpp
+    )
+    target_link_libraries(fiskal_econometrics_tests PRIVATE fiskal_core)
+    if(MSVC)
+        target_compile_options(fiskal_econometrics_tests PRIVATE /W4)
+    else()
+        target_compile_options(fiskal_econometrics_tests PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME fiskal_econometrics_tests COMMAND fiskal_econometrics_tests)
 endif()

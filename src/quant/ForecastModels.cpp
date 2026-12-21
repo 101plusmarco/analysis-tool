@@ -39,7 +39,7 @@ std::vector<double> multiplyPoly(const std::vector<double>& a, const std::vector
     return out;
 }
 
-// Check stationarity / invertibility via companion matrix eigenvalues (< 0.995 inside unit circle)
+// Check stationarity / invertibility via companion roots (< 0.992 inside unit circle so forecasts stay bounded)
 bool polynomialStable(const std::vector<double>& poly_lag_coefs) {
     // poly_lag_coefs[k] corresponds to c_{k+1} in 1 - c_1 B - c_2 B^2 ...
     const size_t deg = poly_lag_coefs.size();
@@ -86,7 +86,7 @@ int chooseDiffOrder(const std::vector<double>& y) {
     if (adf1.ok && adf1.stationary_5pct) {
         return 1;
     }
-    // Check if second difference reduces variance meaningfully
+    // Only take a second difference if it meaningfully cuts variance; d=2 prediction cones expand fast
     const auto d2 = differenceSeries(d1, 1);
     auto varOf = [](const std::vector<double>& v) {
         double m = 0.0;
@@ -682,7 +682,7 @@ std::vector<std::vector<double>> extrapolateExogenousFeatures(
     for (size_t c = 0; c < exog_train.size(); ++c) {
         const auto& col = exog_train[c];
         if (col.empty()) continue;
-        // Extrapolate with strongly damped recent drift so exogenous forecasts stay realistic
+        // Heavily damp recent drift (0.70^h) so extrapolated covariates do not fly off into fantasy
         const size_t n = col.size();
         const double last = col.back();
         double slope = 0.0;
@@ -1096,7 +1096,7 @@ ForecastResult fitProphetAdditive(const std::vector<double>& y,
         ex_sd[c] = std::max(std::sqrt(var / static_cast<double>(n)), 1e-9);
     }
 
-    // Place S changepoints uniformly over first 80% of normalized time t in [0, 1]
+    // Place S changepoints across the first 80% of history so the tail does not overfit last quarter's noise
     std::vector<double> cp_times(static_cast<size_t>(S));
     for (int j = 0; j < S; ++j) {
         cp_times[static_cast<size_t>(j)] = 0.10 + 0.70 * static_cast<double>(j + 1) / static_cast<double>(S + 1);
@@ -1299,7 +1299,7 @@ ForecastResult fitKalmanStateSpace(const std::vector<double>& y, int horizon, co
             const Eigen::VectorXd K_gain = (Pp * H.transpose()) / S;
 
             x = xp + K_gain * v;
-            // Joseph-form covariance update for numerical symmetry & PSD stability
+            // Joseph-form covariance update so floating-point rounding cannot hand us a negative variance
             const Eigen::MatrixXd I_KH = Eigen::MatrixXd::Identity(state_dim, state_dim) - K_gain * H;
             P = I_KH * Pp * I_KH.transpose() + K_gain * R * K_gain.transpose();
 

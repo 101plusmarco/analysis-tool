@@ -9,6 +9,7 @@ namespace fiskal::quant {
 
 namespace {
 
+// Guard against division by zero, which in corporate finance is usually marketed as a turnaround story
 double safeDiv(double num, double den, double fallback = 0.0) noexcept {
     if (!std::isfinite(num) || !std::isfinite(den) || std::abs(den) < 1e-12) return fallback;
     return num / den;
@@ -108,6 +109,7 @@ std::vector<FinancialPeriodRow> extractFinancialStatements(const data::Workbook&
             r.period_label = "P" + std::to_string(i + 1);
         }
 
+        // Missing line items fall back to mark-to-make-believe industry heuristics
         r.revenue = colValAt(rev_col, i);
         r.cogs = cogs_col ? std::abs(colValAt(cogs_col, i)) : r.revenue * 0.40;
         r.gross_profit = gp_col ? colValAt(gp_col, i) : (r.revenue - r.cogs);
@@ -257,12 +259,12 @@ CorporateAnalysisReport computeCorporateAnalysis(const std::vector<FinancialPeri
         const double total_liab = std::max(cur.total_assets - cur.equity, cur.total_debt + cur.current_liabilities);
         if (ta > 1e-6 && total_liab > 1e-6) {
             const double wc = cur.current_assets - cur.current_liabilities;
-            // Retained earnings proxy: 65% of shareholders' equity if not separately reported
-            const double retained_earnings = cur.equity * 0.65;
+            // Retained earnings proxy: 65% of book equity when the filing declines to elaborate
+            const double retained_earnings_proxy = cur.equity * 0.65;
             const double mkt_cap = std::max(1.0, market_price_per_share * cur.shares_diluted);
 
             z.x1_wc_ta = wc / ta;
-            z.x2_re_ta = retained_earnings / ta;
+            z.x2_re_ta = retained_earnings_proxy / ta;
             z.x3_ebit_ta = rep.ttm_ebit / ta;
             z.x4_mcap_tl = mkt_cap / total_liab;
             z.x5_sales_ta = rep.ttm_revenue / ta;
@@ -344,15 +346,15 @@ CorporateAnalysisReport computeCorporateAnalysis(const std::vector<FinancialPeri
     // =========================================================================
     {
         auto& bm = rep.beneish_m;
-        const double cur_rec_rev = safeDiv(cur.receivables, cur_rev_y, 0.1);
-        const double prv_rec_rev = safeDiv(prev.receivables, prv_rev_y, 0.1);
-        bm.dsri = safeDiv(cur_rec_rev, prv_rec_rev, 1.0);
+        const double cur_ar_to_sales = safeDiv(cur.receivables, cur_rev_y, 0.1);
+        const double prv_ar_to_sales = safeDiv(prev.receivables, prv_rev_y, 0.1);
+        bm.dsri = safeDiv(cur_ar_to_sales, prv_ar_to_sales, 1.0);
 
         const double cur_gm = safeDiv(cur_gp_y, cur_rev_y, 0.5);
         const double prv_gm = safeDiv(prv_gp_y, prv_rev_y, 0.5);
         bm.gmi = safeDiv(prv_gm, cur_gm, 1.0);
 
-        // Asset Quality Index (non-current non-PPE share proxy)
+        // Asset Quality Index: assume 65% of non-current assets are real PPE and not goodwill wishful thinking
         const double cur_ppe = std::max(1.0, (cur.total_assets - cur.current_assets) * 0.65);
         const double prv_ppe = std::max(1.0, (prev.total_assets - prev.current_assets) * 0.65);
         const double cur_aq = std::max(0.01, 1.0 - (cur.current_assets + cur_ppe) / std::max(cur.total_assets, 1.0));
